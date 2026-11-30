@@ -495,3 +495,45 @@ pub fn try_capture_selection_non_intrusive() -> Option<String> {
         .and_then(|res| res.text)
         .filter(|s| !s.trim().is_empty())
 }
+
+/// Set or clear the macOS `NSStatusBarButton` highlight state for an `NSStatusItem*`.
+pub fn set_status_item_highlighted(ns_status_item_raw: isize, highlighted: bool) {
+    if ns_status_item_raw == 0 {
+        return;
+    }
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let status_item = ns_status_item_raw as *mut objc2::runtime::AnyObject;
+        let button: *mut objc2::runtime::AnyObject = objc2::msg_send![status_item, button];
+        if !button.is_null() {
+            let _: () = objc2::msg_send![button, highlight: highlighted];
+        }
+    });
+}
+
+/// Query the logical bounding rectangle `(x, y, width, height)` in Quartz top-left coordinates
+/// for the macOS `NSStatusItem*`'s backing window.
+pub fn status_item_logical_rect(ns_status_item_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    if ns_status_item_raw == 0 {
+        return None;
+    }
+    let frame: objc2_foundation::NSRect = objc2::rc::autoreleasepool(|_| unsafe {
+        let status_item = ns_status_item_raw as *mut objc2::runtime::AnyObject;
+        let button: *mut objc2::runtime::AnyObject = objc2::msg_send![status_item, button];
+        if button.is_null() {
+            return None;
+        }
+        let ns_window: *mut objc2::runtime::AnyObject = objc2::msg_send![button, window];
+        if ns_window.is_null() {
+            return None;
+        }
+        let frame: objc2_foundation::NSRect = objc2::msg_send![ns_window, frame];
+        Some(frame)
+    })?;
+
+    let primary_height = core_graphics::display::CGDisplay::main().bounds().size.height;
+    let x = frame.origin.x.round() as i32;
+    let y = (primary_height - (frame.origin.y + frame.size.height)).round() as i32;
+    let w = (frame.size.width.round() as i32).max(1);
+    let h = (frame.size.height.round() as i32).max(1);
+    Some((x, y, w, h))
+}

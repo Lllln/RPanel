@@ -313,6 +313,31 @@ pub fn window_contains_screen_point(
     }
 }
 
+pub fn set_status_item_highlighted(ns_status_item_raw: isize, highlighted: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_status_item_highlighted(ns_status_item_raw, highlighted);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (ns_status_item_raw, highlighted);
+    }
+}
+
+pub fn status_item_logical_rect(ns_status_item_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::status_item_logical_rect(ns_status_item_raw)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ns_status_item_raw;
+        None
+    }
+}
+
 #[cfg(windows)]
 pub struct SingleInstanceGuardInner {
     _guard: windows::WinSingleInstanceGuard,

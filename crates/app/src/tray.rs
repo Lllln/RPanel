@@ -1,84 +1,56 @@
 use std::thread;
 
 use crossbeam_channel::Sender;
+#[cfg(not(target_os = "macos"))]
+use input_hook::ScreenPoint;
 use tracing::warn;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 
-/// Commands emitted from the system tray menu into the GPUI main event loop.
+use crate::placement::ScreenRect;
+
+/// Preset right-click hold thresholds shown in the tray menu.
+pub const THRESHOLD_PRESETS_MS: [u64; 4] = [250, 300, 450, 600];
+
+/// Commands emitted from the custom GPUI tray menu into the main event loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenFromClipboard,
     ToggleEnabled,
     ToggleHotkey,
     SetHoldMs(u64),
+    MenuClosed,
     Quit,
 }
 
-const THRESHOLD_PRESETS_MS: [u64; 4] = [250, 300, 450, 600];
+/// Raw anchor coordinates captured when the user clicks the OS system tray icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayAnchor {
+    pub raw_rect_x: i32,
+    pub raw_rect_y: i32,
+    pub raw_rect_w: i32,
+    pub raw_rect_h: i32,
+    pub raw_cursor_x: i32,
+    pub raw_cursor_y: i32,
+}
 
-/// Owns the native tray icon and menu check items for the lifetime of the app.
+/// Click events emitted by the native system tray icon (left or right button).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayIconClick {
+    Down { anchor: TrayAnchor },
+    Up { anchor: TrayAnchor },
+}
+
+/// Owns the native system tray icon for the lifetime of the app and bridges clicks to GPUI.
 pub struct TrayController {
-    _tray: TrayIcon,
-    enabled_item: CheckMenuItem,
-    hotkey_item: CheckMenuItem,
-    threshold_items: Vec<(u64, CheckMenuItem)>,
+    tray: TrayIcon,
 }
 
 impl TrayController {
-    pub fn init(
-        initial_hold_ms: u64,
-        hotkey_active: bool,
-        command_tx: Sender<TrayCommand>,
-    ) -> Result<Self, String> {
-        let open_item = MenuItem::new("打开 JSON 编辑器（剪贴板）", true, None);
-        let enabled_item = CheckMenuItem::new("启用右键长按唤出", true, true, None);
-        #[cfg(target_os = "macos")]
-        let hotkey_label = "启用全局快捷键 (⌃⌥Space)";
-        #[cfg(not(target_os = "macos"))]
-        let hotkey_label = "启用全局快捷键 (Ctrl+Alt+Space)";
-        let hotkey_item = CheckMenuItem::new(hotkey_label, hotkey_active, hotkey_active, None);
-
-        let threshold_menu = Submenu::new("长按时长阈值", true);
-        let mut threshold_items = Vec::with_capacity(THRESHOLD_PRESETS_MS.len());
-        let mut threshold_ids = Vec::with_capacity(THRESHOLD_PRESETS_MS.len());
-
-        for ms in THRESHOLD_PRESETS_MS {
-            let label = if ms == 300 {
-                format!("{ms} ms（默认）")
-            } else {
-                format!("{ms} ms")
-            };
-            let item = CheckMenuItem::new(label, true, ms == initial_hold_ms, None);
-            threshold_menu
-                .append(&item)
-                .map_err(|e| format!("failed to append threshold menu item: {e}"))?;
-            threshold_ids.push((item.id().clone(), ms));
-            threshold_items.push((ms, item));
-        }
-
-        let quit_item = MenuItem::new("退出 RPanel", true, None);
-
-        let menu = Menu::new();
-        menu.append(&open_item)
-            .map_err(|e| format!("failed to append open menu item: {e}"))?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| format!("failed to append separator: {e}"))?;
-        menu.append(&enabled_item)
-            .map_err(|e| format!("failed to append enabled item: {e}"))?;
-        menu.append(&hotkey_item)
-            .map_err(|e| format!("failed to append hotkey item: {e}"))?;
-        menu.append(&threshold_menu)
-            .map_err(|e| format!("failed to append threshold submenu: {e}"))?;
-        menu.append(&PredefinedMenuItem::separator())
-            .map_err(|e| format!("failed to append separator: {e}"))?;
-        menu.append(&quit_item)
-            .map_err(|e| format!("failed to append quit item: {e}"))?;
-
+    pub fn init(click_tx: Sender<TrayIconClick>) -> Result<Self, String> {
         let icon = build_tray_icon()?;
-        let builder = TrayIconBuilder::new()
-            .with_tooltip("RPanel — 右键悬浮工具面板")
-            .with_menu(Box::new(menu));
+        let builder = TrayIconBuilder::new().with_tooltip("RPanel — 右键悬浮工具面板");
         #[cfg(target_os = "macos")]
         let builder = builder.with_icon_templated(icon);
         #[cfg(not(target_os = "macos"))]
@@ -87,59 +59,122 @@ impl TrayController {
             .build()
             .map_err(|e| format!("failed to build tray icon: {e}"))?;
 
-        let open_id: MenuId = open_item.id().clone();
-        let enabled_id: MenuId = enabled_item.id().clone();
-        let hotkey_id: MenuId = hotkey_item.id().clone();
-        let quit_id: MenuId = quit_item.id().clone();
+        let tray_id = tray.id().clone();
 
         thread::Builder::new()
             .name("rpanel-tray-events".into())
             .spawn(move || {
-                let rx = MenuEvent::receiver();
+                let rx = TrayIconEvent::receiver();
                 while let Ok(event) = rx.recv() {
-                    let cmd = if event.id == open_id {
-                        Some(TrayCommand::OpenFromClipboard)
-                    } else if event.id == enabled_id {
-                        Some(TrayCommand::ToggleEnabled)
-                    } else if event.id == hotkey_id {
-                        Some(TrayCommand::ToggleHotkey)
-                    } else if event.id == quit_id {
-                        Some(TrayCommand::Quit)
-                    } else {
-                        threshold_ids
-                            .iter()
-                            .find(|(id, _)| *id == event.id)
-                            .map(|(_, ms)| TrayCommand::SetHoldMs(*ms))
-                    };
-
-                    if let Some(cmd) = cmd
-                        && command_tx.send(cmd).is_err()
+                    if let TrayIconEvent::Click {
+                        id,
+                        position,
+                        rect,
+                        button,
+                        button_state,
+                    } = event
                     {
-                        break;
+                        if id != tray_id
+                            || !matches!(button, MouseButton::Left | MouseButton::Right)
+                        {
+                            continue;
+                        }
+
+                        let anchor = TrayAnchor {
+                            raw_rect_x: rect.position.x.round() as i32,
+                            raw_rect_y: rect.position.y.round() as i32,
+                            raw_rect_w: rect.size.width as i32,
+                            raw_rect_h: rect.size.height as i32,
+                            raw_cursor_x: position.x.round() as i32,
+                            raw_cursor_y: position.y.round() as i32,
+                        };
+
+                        let click = match button_state {
+                            MouseButtonState::Down => TrayIconClick::Down { anchor },
+                            MouseButtonState::Up => TrayIconClick::Up { anchor },
+                        };
+
+                        if click_tx.send(click).is_err() {
+                            break;
+                        }
                     }
                 }
             })
             .map_err(|e| format!("failed to spawn tray event listener: {e}"))?;
 
-        Ok(Self {
-            _tray: tray,
-            enabled_item,
-            hotkey_item,
-            threshold_items,
-        })
+        Ok(Self { tray })
     }
 
-    pub fn sync_enabled(&self, enabled: bool) {
-        self.enabled_item.set_checked(enabled);
+    /// Resolve the tray icon's anchor rectangle in logical display coordinates.
+    pub fn logical_anchor_rect(&self, fallback: TrayAnchor) -> Option<ScreenRect> {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(item) = self.tray.ns_status_item() {
+                let ptr = std::ptr::from_ref(&*item) as isize;
+                if let Some((x, y, width, height)) = input_hook::status_item_logical_rect(ptr) {
+                    return Some(ScreenRect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    });
+                }
+            }
+            if let Some(cursor) = input_hook::current_cursor_position() {
+                return Some(ScreenRect {
+                    x: cursor.x,
+                    y: cursor.y,
+                    width: 1,
+                    height: 1,
+                });
+            }
+            let _ = fallback;
+            None
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = &self.tray;
+            if fallback.raw_rect_w > 0 && fallback.raw_rect_h > 0 {
+                let tl = input_hook::to_logical_point(ScreenPoint::new(
+                    fallback.raw_rect_x,
+                    fallback.raw_rect_y,
+                ));
+                let br = input_hook::to_logical_point(ScreenPoint::new(
+                    fallback.raw_rect_x + fallback.raw_rect_w,
+                    fallback.raw_rect_y + fallback.raw_rect_h,
+                ));
+                return Some(ScreenRect {
+                    x: tl.x,
+                    y: tl.y,
+                    width: (br.x - tl.x).max(1),
+                    height: (br.y - tl.y).max(1),
+                });
+            }
+            let cursor = input_hook::to_logical_point(ScreenPoint::new(
+                fallback.raw_cursor_x,
+                fallback.raw_cursor_y,
+            ));
+            Some(ScreenRect {
+                x: cursor.x,
+                y: cursor.y,
+                width: 1,
+                height: 1,
+            })
+        }
     }
 
-    pub fn sync_hotkey_enabled(&self, enabled: bool) {
-        self.hotkey_item.set_checked(enabled);
-    }
+    /// Sync the macOS menu bar status item button highlight with the open state of the custom menu.
+    pub fn set_highlighted(&self, highlighted: bool) {
+        #[cfg(target_os = "macos")]
+        if let Some(item) = self.tray.ns_status_item() {
+            let ptr = std::ptr::from_ref(&*item) as isize;
+            input_hook::set_status_item_highlighted(ptr, highlighted);
+        }
 
-    pub fn sync_threshold(&self, active_ms: u64) {
-        for (ms, item) in &self.threshold_items {
-            item.set_checked(*ms == active_ms);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&self.tray, highlighted);
         }
     }
 }

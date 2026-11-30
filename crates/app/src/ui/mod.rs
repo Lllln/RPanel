@@ -4,6 +4,7 @@ pub mod panel;
 pub mod quick_menu;
 pub mod status_bar;
 pub mod toolbar;
+pub mod tray_menu;
 
 use json_engine::JsonEngineError;
 

@@ -308,6 +308,18 @@ pub fn window_contains_screen_point(native_handle: isize, point: ScreenPoint) ->
     platform::window_contains_screen_point(native_handle, point)
 }
 
+/// Set or clear the macOS `NSStatusBarButton` highlight state for an `NSStatusItem*`.
+/// No-op on non-macOS platforms.
+pub fn set_status_item_highlighted(ns_status_item_raw: isize, highlighted: bool) {
+    platform::set_status_item_highlighted(ns_status_item_raw, highlighted);
+}
+
+/// Query the logical bounding rectangle `(x, y, width, height)` in Quartz top-left coordinates
+/// for a macOS `NSStatusItem*`. Returns `None` on non-macOS platforms.
+pub fn status_item_logical_rect(ns_status_item_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    platform::status_item_logical_rect(ns_status_item_raw)
+}
+
 /// Process-lifetime guard ensuring only a single instance of RPanel runs per user session.
 /// Dropping this guard releases the OS kernel lock (and the OS also releases it automatically on crash).
 pub struct SingleInstanceGuard {

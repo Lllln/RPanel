@@ -7,7 +7,11 @@ pub const QUICK_MENU_WIDTH: i32 = 152;
 pub const QUICK_MENU_HEIGHT: i32 = 48;
 pub const QUICK_MENU_INSIGHT_WIDTH: i32 = 348;
 pub const QUICK_MENU_INSIGHT_HEIGHT: i32 = 112;
+pub const TRAY_MENU_WIDTH: i32 = 284;
+pub const TRAY_MENU_HEIGHT: i32 = 286;
 pub const EDGE_MARGIN: i32 = 16;
+pub const TRAY_EDGE_MARGIN: i32 = 8;
+pub const TRAY_ANCHOR_GAP: i32 = 6;
 
 /// Logical rectangle representing a monitor work area or floating panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +76,61 @@ pub fn resolve_quick_menu_placement(
         (QUICK_MENU_WIDTH, QUICK_MENU_HEIGHT)
     };
     resolve_window_placement(cursor, width, height, 10, cx)
+}
+
+/// Resolve the target display and clamped bounds for the custom styled system-tray popover menu.
+/// Anchors below the icon when the tray sits in the upper half of the display (macOS menu bar /
+/// top-docked taskbar) and above the icon when the tray sits in the lower half (Windows taskbar).
+pub fn resolve_tray_menu_placement(
+    anchor: Option<ScreenRect>,
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let win_size: Size<Pixels> = size(px(TRAY_MENU_WIDTH as f32), px(TRAY_MENU_HEIGHT as f32));
+
+    let Some(anchor) = anchor else {
+        let primary = cx.primary_display();
+        let display_id = primary.as_ref().map(|d| d.id());
+        let bounds = Bounds::centered(display_id, win_size, cx);
+        return (display_id, bounds);
+    };
+
+    let center_x = anchor.x + anchor.width / 2;
+    let center_y = anchor.y + anchor.height / 2;
+
+    let target_display = cx
+        .displays()
+        .into_iter()
+        .find(|display| {
+            let b = display.bounds();
+            let left = f32::from(b.origin.x).round() as i32;
+            let top = f32::from(b.origin.y).round() as i32;
+            let w = f32::from(b.size.width).round() as i32;
+            let h = f32::from(b.size.height).round() as i32;
+            center_x >= left && center_x < left + w && center_y >= top && center_y < top + h
+        })
+        .or_else(|| cx.primary_display());
+
+    if let Some(display) = target_display {
+        let b = display.bounds();
+        let work_area = ScreenRect {
+            x: f32::from(b.origin.x).round() as i32,
+            y: f32::from(b.origin.y).round() as i32,
+            width: f32::from(b.size.width).round() as i32,
+            height: f32::from(b.size.height).round() as i32,
+        };
+        let (x, y) = place_near_tray_anchor(
+            anchor,
+            TRAY_MENU_WIDTH,
+            TRAY_MENU_HEIGHT,
+            work_area,
+            TRAY_EDGE_MARGIN,
+            TRAY_ANCHOR_GAP,
+        );
+        let bounds = Bounds::new(Point::new(px(x as f32), px(y as f32)), win_size);
+        return (Some(display.id()), bounds);
+    }
+
+    (None, Bounds::centered(None, win_size, cx))
 }
 
 fn resolve_window_placement(
@@ -163,6 +222,34 @@ pub fn place_near_cursor(
     (x, y)
 }
 
+/// Compute an in-bounds top-left coordinate for a tray menu anchored directly below (top menu bar)
+/// or directly above (bottom taskbar) the tray icon rectangle.
+pub fn place_near_tray_anchor(
+    anchor: ScreenRect,
+    menu_width: i32,
+    menu_height: i32,
+    work_area: ScreenRect,
+    margin: i32,
+    gap: i32,
+) -> (i32, i32) {
+    let max_x = (work_area.x + work_area.width - menu_width - margin).max(work_area.x + margin);
+    let max_y = (work_area.y + work_area.height - menu_height - margin).max(work_area.y + margin);
+
+    let preferred_x = anchor.x + (anchor.width - menu_width) / 2;
+    let anchor_center_y = anchor.y + anchor.height / 2;
+    let display_mid_y = work_area.y + work_area.height / 2;
+
+    let preferred_y = if anchor_center_y <= display_mid_y {
+        anchor.y + anchor.height + gap
+    } else {
+        anchor.y - menu_height - gap
+    };
+
+    let x = preferred_x.clamp(work_area.x + margin, max_x);
+    let y = preferred_y.clamp(work_area.y + margin, max_y);
+    (x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,5 +278,62 @@ mod tests {
         let (x, y) = place_near_cursor(-1910, 50, 680, 480, work, 16, 14);
         assert!(x >= -1904 && x + 680 <= -16);
         assert!(y >= 16 && y + 480 <= 1064);
+    }
+
+    #[test]
+    fn anchors_tray_menu_below_macos_menu_bar_icon() {
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+        };
+        let anchor = ScreenRect {
+            x: 1280,
+            y: 0,
+            width: 28,
+            height: 24,
+        };
+        let (x, y) = place_near_tray_anchor(anchor, TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT, work, 8, 6);
+        assert_eq!(y, 30);
+        assert!(x >= 8 && x + TRAY_MENU_WIDTH <= 1432);
+    }
+
+    #[test]
+    fn anchors_tray_menu_above_windows_bottom_taskbar_icon() {
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let anchor = ScreenRect {
+            x: 1760,
+            y: 1040,
+            width: 24,
+            height: 40,
+        };
+        let (x, y) = place_near_tray_anchor(anchor, TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT, work, 8, 6);
+        assert_eq!(y, 1040 - TRAY_MENU_HEIGHT - 6);
+        assert!(x >= 8 && x + TRAY_MENU_WIDTH <= 1912);
+    }
+
+    #[test]
+    fn clamps_tray_menu_near_far_right_edge() {
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+        };
+        let anchor = ScreenRect {
+            x: 1412,
+            y: 0,
+            width: 24,
+            height: 24,
+        };
+        let (x, y) = place_near_tray_anchor(anchor, TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT, work, 8, 6);
+        assert_eq!(x, 1440 - TRAY_MENU_WIDTH - 8);
+        assert_eq!(y, 30);
     }
 }

@@ -30,15 +30,18 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::placement::{resolve_panel_placement, resolve_quick_menu_placement};
+use crate::placement::{
+    ScreenRect, resolve_panel_placement, resolve_quick_menu_placement, resolve_tray_menu_placement,
+};
 use crate::state::{AppSettings, PanelDraftSnapshot};
-use crate::tray::{TrayCommand, TrayController};
+use crate::tray::{TrayCommand, TrayController, TrayIconClick};
 use crate::ui::panel::{
     FloatingPanel, PanelInitContent, SharedDraftStore, register_keybindings,
 };
 use crate::ui::quick_menu::{
     OpenEditorRequest, QuickActionMenu, register_quick_menu_keybindings,
 };
+use crate::ui::tray_menu::{TrayMenu, TrayMenuState, register_tray_menu_keybindings};
 
 #[derive(Clone)]
 struct TrackedWindow {
@@ -51,8 +54,12 @@ struct TrackedWindow {
 struct AppRuntime {
     settings: AppSettings,
     active_menu: Option<TrackedWindow>,
+    active_tray_menu: Option<TrackedWindow>,
+    tray_menu_dismissed_at: Arc<Mutex<Option<Instant>>>,
+    suppress_next_tray_up: bool,
     active_panels: Vec<TrackedWindow>,
     draft_store: SharedDraftStore,
+    tray_cmd_tx: Sender<TrayCommand>,
     open_editor_tx: Sender<OpenEditorRequest>,
     new_panel_tx: Sender<()>,
     tray: Option<TrayController>,
@@ -67,6 +74,7 @@ impl Global for AppRuntime {}
 struct LaunchArgs {
     preview: bool,
     preview_menu: bool,
+    preview_tray_menu: bool,
     preview_text: Option<String>,
     hold_ms: u64,
 }
@@ -74,6 +82,7 @@ struct LaunchArgs {
 fn parse_args() -> LaunchArgs {
     let mut preview = false;
     let mut preview_menu = false;
+    let mut preview_tray_menu = false;
     let mut preview_text = None;
     let mut hold_ms = 300u64;
     let mut args = env::args().skip(1);
@@ -81,6 +90,7 @@ fn parse_args() -> LaunchArgs {
         match arg.as_str() {
             "--preview" => preview = true,
             "--preview-menu" => preview_menu = true,
+            "--preview-tray-menu" => preview_tray_menu = true,
             "--preview-text" => {
                 preview_text = args.next();
             }
@@ -95,6 +105,7 @@ fn parse_args() -> LaunchArgs {
     LaunchArgs {
         preview,
         preview_menu,
+        preview_tray_menu,
         preview_text,
         hold_ms,
     }
@@ -164,7 +175,9 @@ fn main() {
             Theme::change(ThemeMode::Light, None, cx);
             register_keybindings(cx);
             register_quick_menu_keybindings(cx);
+            register_tray_menu_keybindings(cx);
 
+            let (tray_click_tx, tray_click_rx) = unbounded::<TrayIconClick>();
             let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
             let (open_editor_tx, open_editor_rx) = unbounded::<OpenEditorRequest>();
             let (new_panel_tx, new_panel_rx) = unbounded::<()>();
@@ -181,7 +194,7 @@ fn main() {
             };
             let hotkey_active = hotkey_handle.is_some();
 
-            let tray = match TrayController::init(args.hold_ms, hotkey_active, tray_tx) {
+            let tray = match TrayController::init(tray_click_tx) {
                 Ok(controller) => Some(controller),
                 Err(err) => {
                     warn!("System tray unavailable: {err}");
@@ -221,8 +234,12 @@ fn main() {
                     hold_duration: initial_config.hold_duration,
                 },
                 active_menu: None,
+                active_tray_menu: None,
+                tray_menu_dismissed_at: Arc::new(Mutex::new(None)),
+                suppress_next_tray_up: false,
                 active_panels: Vec::new(),
                 draft_store: Arc::new(Mutex::new(None)),
+                tray_cmd_tx: tray_tx,
                 open_editor_tx,
                 new_panel_tx,
                 tray,
@@ -232,7 +249,9 @@ fn main() {
                 _single_instance: single_instance,
             });
 
-            if args.preview_menu {
+            if args.preview_tray_menu {
+                open_tray_menu(None, cx);
+            } else if args.preview_menu {
                 let text = args
                     .preview_text
                     .unwrap_or_else(|| r#"{"app":"RPanel","mode":"quick-menu"}"#.to_string());
@@ -256,6 +275,11 @@ fn main() {
                     cx.background_executor()
                         .timer(Duration::from_millis(16))
                         .await;
+
+                    let mut pending_tray_clicks = Vec::new();
+                    while let Ok(click) = tray_click_rx.try_recv() {
+                        pending_tray_clicks.push(click);
+                    }
 
                     let mut pending_tray = Vec::new();
                     while let Ok(cmd) = tray_rx.try_recv() {
@@ -286,7 +310,8 @@ fn main() {
                         pending_new_panels += 1;
                     }
 
-                    if pending_tray.is_empty()
+                    if pending_tray_clicks.is_empty()
+                        && pending_tray.is_empty()
                         && pending_hooks.is_empty()
                         && pending_hotkeys.is_empty()
                         && pending_opens.is_empty()
@@ -300,6 +325,9 @@ fn main() {
                             if handle_tray_command(cmd, cx) {
                                 return true;
                             }
+                        }
+                        for click in pending_tray_clicks {
+                            handle_tray_icon_click(click, cx);
                         }
                         for ev in pending_hooks {
                             handle_hook_event(ev, cx);
@@ -380,6 +408,81 @@ fn resolve_open_editor_content_inner(
     PanelInitContent::Raw(non_empty)
 }
 
+const TRAY_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(250);
+
+fn handle_tray_icon_click(click: TrayIconClick, cx: &mut App) {
+    match click {
+        TrayIconClick::Down { .. } => {
+            let existing = cx.global_mut::<AppRuntime>().active_tray_menu.take();
+            if let Some(tracked) = existing {
+                let was_alive = tracked
+                    .handle
+                    .update(cx, |_, window, _| {
+                        window.remove_window();
+                    })
+                    .is_ok();
+                if was_alive {
+                    let runtime = cx.global_mut::<AppRuntime>();
+                    runtime.suppress_next_tray_up = true;
+                    if let Ok(mut guard) = runtime.tray_menu_dismissed_at.lock() {
+                        *guard = Some(Instant::now());
+                    }
+                    if let Some(tray) = &runtime.tray {
+                        tray.set_highlighted(false);
+                    }
+                    return;
+                }
+            }
+
+            let recently_dismissed = {
+                let runtime = cx.global::<AppRuntime>();
+                runtime
+                    .tray_menu_dismissed_at
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|t| t.elapsed() < TRAY_TOGGLE_DEBOUNCE)
+            };
+            cx.global_mut::<AppRuntime>().suppress_next_tray_up = recently_dismissed;
+        }
+        TrayIconClick::Up { anchor } => {
+            let suppressed = {
+                let runtime = cx.global_mut::<AppRuntime>();
+                std::mem::replace(&mut runtime.suppress_next_tray_up, false)
+            };
+            if suppressed {
+                if let Some(tray) = &cx.global::<AppRuntime>().tray {
+                    tray.set_highlighted(false);
+                }
+                return;
+            }
+
+            let existing = cx.global_mut::<AppRuntime>().active_tray_menu.take();
+            if let Some(tracked) = existing {
+                let was_alive = tracked
+                    .handle
+                    .update(cx, |_, window, _| {
+                        window.remove_window();
+                    })
+                    .is_ok();
+                if was_alive {
+                    if let Some(tray) = &cx.global::<AppRuntime>().tray {
+                        tray.set_highlighted(false);
+                    }
+                    return;
+                }
+            }
+
+            let logical_anchor = cx
+                .global::<AppRuntime>()
+                .tray
+                .as_ref()
+                .and_then(|tray| tray.logical_anchor_rect(anchor));
+            open_tray_menu(logical_anchor, cx);
+        }
+    }
+}
+
 fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
     match cmd {
         TrayCommand::OpenFromClipboard => {
@@ -395,9 +498,6 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
                 if let Some(ctrl) = &runtime.hook_control {
                     ctrl.set_enabled(runtime.settings.hook_enabled);
                 }
-                if let Some(tray) = &runtime.tray {
-                    tray.sync_enabled(runtime.settings.hook_enabled);
-                }
                 runtime.settings.hook_enabled
             };
             info!(enabled = next, "toggled global right-click hook");
@@ -409,9 +509,6 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
                 if let Some(hotkey) = &runtime.hotkey_handle {
                     runtime.settings.hotkey_enabled = !runtime.settings.hotkey_enabled;
                     hotkey.set_enabled(runtime.settings.hotkey_enabled);
-                    if let Some(tray) = &runtime.tray {
-                        tray.sync_hotkey_enabled(runtime.settings.hotkey_enabled);
-                    }
                 }
                 runtime.settings.hotkey_enabled
             };
@@ -426,11 +523,25 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
                 if let Some(ctrl) = &runtime.hook_control {
                     ctrl.set_hold_duration(duration);
                 }
-                if let Some(tray) = &runtime.tray {
-                    tray.sync_threshold(ms);
-                }
             }
             info!(hold_ms = ms, "updated long-press threshold");
+            false
+        }
+        TrayCommand::MenuClosed => {
+            let active_handle = cx
+                .global::<AppRuntime>()
+                .active_tray_menu
+                .as_ref()
+                .map(|tracked| tracked.handle);
+            let still_alive = active_handle
+                .is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok());
+            if !still_alive {
+                let runtime = cx.global_mut::<AppRuntime>();
+                runtime.active_tray_menu = None;
+                if let Some(tray) = &runtime.tray {
+                    tray.set_highlighted(false);
+                }
+            }
             false
         }
         TrayCommand::Quit => {
@@ -528,9 +639,13 @@ fn handle_hook_event(event: HookEvent, cx: &mut App) {
 }
 
 fn handle_global_mouse_down(position: ScreenPoint, at: Instant, cx: &mut App) {
-    let (menu, panels) = {
+    let (menu, tray_menu, panels) = {
         let runtime = cx.global::<AppRuntime>();
-        (runtime.active_menu.clone(), runtime.active_panels.clone())
+        (
+            runtime.active_menu.clone(),
+            runtime.active_tray_menu.clone(),
+            runtime.active_panels.clone(),
+        )
     };
 
     if let Some(tracked) = menu
@@ -543,6 +658,25 @@ fn handle_global_mouse_down(position: ScreenPoint, at: Instant, cx: &mut App) {
             .is_some_and(|current| current.handle == tracked.handle)
         {
             runtime.active_menu = None;
+        }
+    }
+
+    if let Some(tracked) = tray_menu
+        && should_clear_after_outside_click(&tracked, position, at, cx)
+    {
+        let runtime = cx.global_mut::<AppRuntime>();
+        if runtime
+            .active_tray_menu
+            .as_ref()
+            .is_some_and(|current| current.handle == tracked.handle)
+        {
+            runtime.active_tray_menu = None;
+            if let Ok(mut guard) = runtime.tray_menu_dismissed_at.lock() {
+                *guard = Some(Instant::now());
+            }
+            if let Some(tray) = &runtime.tray {
+                tray.set_highlighted(false);
+            }
         }
     }
 
@@ -603,23 +737,106 @@ fn native_window_handle(window: &Window) -> Option<isize> {
     }
 }
 
+fn open_tray_menu(anchor: Option<ScreenRect>, cx: &mut App) {
+    let (prev_menu, prev_tray_menu, state, command_tx, dismissed_at, dismiss_watch) = {
+        let runtime = cx.global_mut::<AppRuntime>();
+        let prev_menu = runtime.active_menu.take();
+        let prev_tray = runtime.active_tray_menu.take();
+        let state = TrayMenuState {
+            hook_enabled: runtime.settings.hook_enabled,
+            hotkey_available: runtime.hotkey_handle.is_some(),
+            hotkey_enabled: runtime.settings.hotkey_enabled,
+            hold_ms: runtime.settings.hold_duration.as_millis() as u64,
+        };
+        let tx = runtime.tray_cmd_tx.clone();
+        let dismissed_at = Arc::clone(&runtime.tray_menu_dismissed_at);
+        let watch = runtime
+            .hook_control
+            .as_ref()
+            .map(|ctrl| ctrl.acquire_dismiss_watch());
+        (prev_menu, prev_tray, state, tx, dismissed_at, watch)
+    };
+    dismiss_window(prev_menu, cx);
+    dismiss_window(prev_tray_menu, cx);
+
+    let (display_id, bounds) = resolve_tray_menu_placement(anchor, cx);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    match open_floating_window(
+        options,
+        crate::ui::panel::palette::CARD_BG,
+        cx,
+        |rounded, window, cx| {
+            cx.new(|cx| {
+                TrayMenu::new(
+                    state,
+                    command_tx,
+                    dismissed_at,
+                    rounded,
+                    dismiss_watch,
+                    window,
+                    cx,
+                )
+            })
+        },
+    ) {
+        Ok((handle, _menu)) => {
+            let runtime = cx.global_mut::<AppRuntime>();
+            runtime.active_tray_menu = Some(TrackedWindow {
+                handle,
+                opened_at: Instant::now(),
+                dismiss_on_outside_click: true,
+                pinned: Arc::new(AtomicBool::new(false)),
+            });
+            if let Some(tray) = &runtime.tray {
+                tray.set_highlighted(true);
+            }
+            cx.activate(true);
+        }
+        Err(err) => {
+            if let Some(tray) = &cx.global::<AppRuntime>().tray {
+                tray.set_highlighted(false);
+            }
+            error!("Failed to open custom tray menu: {err:?}");
+        }
+    }
+}
+
 fn open_quick_menu(
     cursor: Option<ScreenPoint>,
     captured_text: Option<String>,
     is_explicit_selection: bool,
     cx: &mut App,
 ) {
-    let (prev_menu, open_editor_tx, dismiss_watch) = {
+    let (prev_menu, prev_tray_menu, open_editor_tx, dismiss_watch) = {
         let runtime = cx.global_mut::<AppRuntime>();
         let prev = runtime.active_menu.take();
+        let prev_tray = runtime.active_tray_menu.take();
+        if let Some(tray) = &runtime.tray {
+            tray.set_highlighted(false);
+        }
         let tx = runtime.open_editor_tx.clone();
         let watch = runtime
             .hook_control
             .as_ref()
             .map(|ctrl| ctrl.acquire_dismiss_watch());
-        (prev, tx, watch)
+        (prev, prev_tray, tx, watch)
     };
     dismiss_window(prev_menu, cx);
+    dismiss_window(prev_tray_menu, cx);
 
     let smart_insight = captured_text
         .as_deref()
@@ -686,9 +903,21 @@ fn open_floating_panel(
     let initial_pinned = !auto_hide_on_blur;
     let pinned = Arc::new(AtomicBool::new(initial_pinned));
 
-    let (prev_menu, existing_panels, hook_control, dismiss_watch, draft_store, new_panel_tx) = {
+    let (
+        prev_menu,
+        prev_tray_menu,
+        existing_panels,
+        hook_control,
+        dismiss_watch,
+        draft_store,
+        new_panel_tx,
+    ) = {
         let runtime = cx.global_mut::<AppRuntime>();
         let prev_menu = runtime.active_menu.take();
+        let prev_tray_menu = runtime.active_tray_menu.take();
+        if let Some(tray) = &runtime.tray {
+            tray.set_highlighted(false);
+        }
         let existing_panels = std::mem::take(&mut runtime.active_panels);
         let hook_control = runtime.hook_control.clone();
         let watch = if !initial_pinned {
@@ -700,6 +929,7 @@ fn open_floating_panel(
         let new_panel_tx = runtime.new_panel_tx.clone();
         (
             prev_menu,
+            prev_tray_menu,
             existing_panels,
             hook_control,
             watch,
@@ -708,6 +938,7 @@ fn open_floating_panel(
         )
     };
     dismiss_window(prev_menu, cx);
+    dismiss_window(prev_tray_menu, cx);
 
     // Keep all live pinned panels open for side-by-side comparison; dismiss unpinned panels
     // when opening via standard triggers so temporary windows never pile up.
