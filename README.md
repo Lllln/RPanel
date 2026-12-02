@@ -9,7 +9,7 @@
 | 平台 | 下载文件 | 安装与使用 |
 | --- | --- | --- |
 | **Windows (x64)** | `RPanel-v*-windows-x64.zip` | 解压后直接双击运行 `rpanel.exe`（已静态链接运行时，无需安装依赖） |
-| **macOS (Apple Silicon)** | `RPanel-v*-macos-arm64.dmg` | 打开镜像将 `RPanel.app` 拖入「应用程序」 |
+| **macOS (Apple Silicon / M 系列)** | `RPanel-v*-macos-arm64.dmg` | 打开镜像将 `RPanel.app` 拖入「应用程序」 |
 | **macOS (Intel)** | `RPanel-v*-macos-x64.dmg` | 打开镜像将 `RPanel.app` 拖入「应用程序」 |
 
 > **macOS 首次启动提示**：
