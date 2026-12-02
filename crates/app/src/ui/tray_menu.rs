@@ -13,11 +13,27 @@ use input_hook::DismissWatchGuard;
 use crate::tray::{THRESHOLD_PRESETS_MS, TrayCommand};
 use crate::ui::panel::palette;
 
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-64.png");
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_AUTHOR: &str = "ln";
+const GITHUB_REPO_URL: &str = "https://github.com/Lllln/RPanel";
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-128.png");
 
 fn app_icon_image() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    Arc::clone(ICON.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec()))))
+    Arc::clone(
+        ICON.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec()))),
+    )
+}
+
+fn platform_runtime_label() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        other => other,
+    };
+    format!("{os} · {}", std::env::consts::ARCH)
 }
 
 const CLIPBOARD_CODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m10 12-2 2 2 2"/><path d="m14 12 2 2-2 2"/></svg>"#;
@@ -25,6 +41,14 @@ const CLIPBOARD_CODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 const MOUSE_HOLD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></svg>"#;
 
 const KEYBOARD_SHORTCUT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>"#;
+
+const INFO_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
+
+const CHEVRON_RIGHT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#;
+
+const CHEVRON_LEFT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"#;
+
+const EXTERNAL_LINK_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>"#;
 
 const POWER_QUIT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10"/><path d="M18.4 6.6a9 9 0 1 1-12.77.04"/></svg>"#;
 
@@ -39,6 +63,12 @@ pub fn register_tray_menu_keybindings(cx: &mut App) {
 
 const TRAY_BLUR_GRACE: Duration = Duration::from_millis(260);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrayMenuPage {
+    Main,
+    About,
+}
+
 /// Initial settings snapshot passed into [`TrayMenu`].
 #[derive(Debug, Clone, Copy)]
 pub struct TrayMenuState {
@@ -51,6 +81,7 @@ pub struct TrayMenuState {
 /// Custom Apple-inspired floating system-tray popover menu matching RPanel's light surface style.
 pub struct TrayMenu {
     focus_handle: FocusHandle,
+    page: TrayMenuPage,
     state: TrayMenuState,
     command_tx: Sender<TrayCommand>,
     dismissed_at: Arc<Mutex<Option<Instant>>>,
@@ -86,6 +117,7 @@ impl TrayMenu {
 
         Self {
             focus_handle,
+            page: TrayMenuPage::Main,
             state,
             command_tx,
             dismissed_at,
@@ -123,6 +155,16 @@ impl TrayMenu {
         }
         self.state.hold_ms = ms;
         let _ = self.command_tx.send(TrayCommand::SetHoldMs(ms));
+        cx.notify();
+    }
+
+    fn show_about(&mut self, cx: &mut Context<Self>) {
+        self.page = TrayMenuPage::About;
+        cx.notify();
+    }
+
+    fn show_main(&mut self, cx: &mut Context<Self>) {
+        self.page = TrayMenuPage::Main;
         cx.notify();
     }
 
@@ -166,31 +208,34 @@ fn render_toggle_switch(enabled: bool) -> impl IntoElement {
     track.child(div().size(px(14.0)).rounded_full().bg(rgb(0xFFFFFF)))
 }
 
-impl Render for TrayMenu {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shell = div()
-            .key_context("RPanelTrayMenu")
-            .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|_, _: &DismissTrayMenu, window, _| {
-                window.remove_window();
-            }))
-            .on_action(cx.listener(|this, _: &ConfirmTrayMenu, window, _| {
-                this.open_from_clipboard(window);
-            }))
-            .size_full()
-            .bg(rgb(palette::CARD_BG))
-            .border_1()
-            .border_color(rgb(palette::BORDER_OUTER))
-            .flex()
-            .flex_col()
-            .overflow_hidden();
+fn render_info_row(label: &'static str, value: String, emphasized: bool) -> impl IntoElement {
+    let value_el = div().text_xs().text_color(rgb(palette::INK_PRIMARY));
+    let value_el = if emphasized {
+        value_el.font_semibold()
+    } else {
+        value_el.font_medium()
+    };
 
-        let (shell, top_radius) = if self.rounded {
-            (shell.rounded(px(12.0)), px(11.0))
-        } else {
-            (shell, px(0.0))
-        };
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .h(px(26.0))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(palette::INK_SECONDARY))
+                .child(label),
+        )
+        .child(value_el.child(value))
+}
 
+impl TrayMenu {
+    fn render_main_page(
+        &mut self,
+        top_radius: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let (status_bg, status_dot, status_fg, status_text) = if self.state.hook_enabled {
             (
                 palette::TS_TINT,
@@ -523,39 +568,102 @@ impl Render for TrayMenu {
             )
             .child(segmented_control);
 
-        let quit_section = div().p(px(6.0)).child(
-            div()
-                .id("tray-menu-quit")
-                .group("tray-quit")
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .w_full()
-                .h(px(34.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .text_color(rgb(palette::INK_SECONDARY))
-                .hover(|s| {
-                    s.bg(rgb(palette::ERR_TINT))
-                        .text_color(rgb(palette::ERR_TEXT))
-                })
-                .active(|s| s.bg(rgb(palette::ERR_BORDER)))
-                .on_click(cx.listener(|this, _, window, _| {
-                    this.quit_app(window);
-                }))
-                .child(
-                    svg()
-                        .data(POWER_QUIT_SVG)
-                        .size(px(15.0))
-                        .flex_shrink_0()
-                        .text_color(rgb(palette::INK_SECONDARY))
-                        .group_hover("tray-quit", |s| s.text_color(rgb(palette::ERR_TEXT))),
-                )
-                .child(div().text_sm().font_medium().child("退出 RPanel")),
-        );
+        let about_row = div()
+            .id("tray-menu-about")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
+            .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_about(cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Icon::empty()
+                            .data(INFO_CIRCLE_SVG)
+                            .size(px(15.0))
+                            .text_color(rgb(palette::INK_SECONDARY)),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(rgb(palette::INK_PRIMARY))
+                            .child("关于 RPanel"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(palette::INK_TERTIARY))
+                            .child(format!("v{APP_VERSION}")),
+                    )
+                    .child(
+                        Icon::empty()
+                            .data(CHEVRON_RIGHT_SVG)
+                            .size(px(13.0))
+                            .text_color(rgb(palette::INK_TERTIARY)),
+                    ),
+            );
 
-        shell
+        let quit_row = div()
+            .id("tray-menu-quit")
+            .group("tray-quit")
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .text_color(rgb(palette::INK_SECONDARY))
+            .hover(|s| {
+                s.bg(rgb(palette::ERR_TINT))
+                    .text_color(rgb(palette::ERR_TEXT))
+            })
+            .active(|s| s.bg(rgb(palette::ERR_BORDER)))
+            .on_click(cx.listener(|this, _, window, _| {
+                this.quit_app(window);
+            }))
+            .child(
+                svg()
+                    .data(POWER_QUIT_SVG)
+                    .size(px(15.0))
+                    .flex_shrink_0()
+                    .text_color(rgb(palette::INK_SECONDARY))
+                    .group_hover("tray-quit", |s| s.text_color(rgb(palette::ERR_TEXT))),
+            )
+            .child(div().text_sm().font_medium().child("退出 RPanel"));
+
+        let footer_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(6.0))
+            .child(about_row)
+            .child(quit_row);
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
             .child(header)
             .child(open_editor_section)
             .child(
@@ -572,6 +680,199 @@ impl Render for TrayMenu {
                     .mx(px(10.0))
                     .bg(rgb(palette::BORDER_SUBTLE)),
             )
-            .child(quit_section)
+            .child(footer_section)
+    }
+
+    fn render_about_page(
+        &mut self,
+        top_radius: gpui_kit::Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .h(px(40.0))
+            .px(px(8.0))
+            .bg(rgb(palette::HEADER_BG))
+            .rounded_tl(top_radius)
+            .rounded_tr(top_radius)
+            .border_b_1()
+            .border_color(rgb(palette::BORDER_SUBTLE))
+            .child(
+                div()
+                    .id("tray-about-back")
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette::HOVER_BG)))
+                    .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_main(cx);
+                    }))
+                    .child(
+                        Icon::empty()
+                            .data(CHEVRON_LEFT_SVG)
+                            .size(px(14.0))
+                            .text_color(rgb(palette::ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(palette::ACCENT))
+                            .child("返回"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(rgb(palette::INK_PRIMARY))
+                    .child("关于 RPanel"),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(palette::PILL_BG))
+                    .text_xs()
+                    .text_color(rgb(palette::INK_SECONDARY))
+                    .child(format!("v{APP_VERSION}")),
+            );
+
+        let hero = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.0))
+            .child(
+                img(app_icon_image())
+                    .size(px(52.0))
+                    .flex_shrink_0()
+                    .object_fit(ObjectFit::Contain),
+            )
+            .child(
+                div()
+                    .text_base()
+                    .font_semibold()
+                    .text_color(rgb(palette::INK_PRIMARY))
+                    .child("RPanel"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(palette::INK_SECONDARY))
+                    .child("轻量级桌面悬浮 JSON 与极客效率工具"),
+            );
+
+        let info_card = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px(px(11.0))
+            .py(px(4.0))
+            .rounded(px(9.0))
+            .bg(rgb(palette::SURFACE_BG))
+            .border_1()
+            .border_color(rgb(palette::BORDER_SUBTLE))
+            .child(render_info_row("作者", APP_AUTHOR.to_string(), true))
+            .child(div().h(px(1.0)).bg(rgb(palette::BORDER_SUBTLE)))
+            .child(render_info_row("运行环境", platform_runtime_label(), false))
+            .child(div().h(px(1.0)).bg(rgb(palette::BORDER_SUBTLE)))
+            .child(render_info_row("技术栈", "Rust · GPUI".to_string(), false));
+
+        let github_button = div()
+            .id("tray-about-github")
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(32.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .bg(rgb(palette::ACCENT_TINT))
+            .border_1()
+            .border_color(rgb(palette::ACCENT_BORDER))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette::ACCENT_BORDER)))
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.open_url(GITHUB_REPO_URL);
+                window.remove_window();
+            }))
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(rgb(palette::ACCENT))
+                    .child("GitHub · Lllln/RPanel"),
+            )
+            .child(
+                Icon::empty()
+                    .data(EXTERNAL_LINK_SVG)
+                    .size(px(13.0))
+                    .text_color(rgb(palette::ACCENT)),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(12.0))
+                    .child(hero)
+                    .child(info_card)
+                    .child(github_button),
+            )
+    }
+}
+
+impl Render for TrayMenu {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shell = div()
+            .key_context("RPanelTrayMenu")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &DismissTrayMenu, window, cx| {
+                if this.page == TrayMenuPage::About {
+                    this.show_main(cx);
+                } else {
+                    window.remove_window();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmTrayMenu, window, _| {
+                if this.page == TrayMenuPage::Main {
+                    this.open_from_clipboard(window);
+                }
+            }))
+            .size_full()
+            .bg(rgb(palette::CARD_BG))
+            .border_1()
+            .border_color(rgb(palette::BORDER_OUTER))
+            .flex()
+            .flex_col()
+            .overflow_hidden();
+
+        let (shell, top_radius) = if self.rounded {
+            (shell.rounded(px(12.0)), px(11.0))
+        } else {
+            (shell, px(0.0))
+        };
+
+        match self.page {
+            TrayMenuPage::Main => shell.child(self.render_main_page(top_radius, cx)),
+            TrayMenuPage::About => shell.child(self.render_about_page(top_radius, cx)),
+        }
     }
 }
