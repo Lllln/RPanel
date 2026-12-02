@@ -2,6 +2,20 @@
 
 纯 Rust + GPUI 编写的 **Windows / macOS** 轻量级桌面悬浮效率工具。常驻系统托盘，无 WebView 依赖，通过长按右键或全局快捷键随时唤出，自动识别选中文本并展示智能洞察卡片或结构化 JSON 编辑器。
 
+## 下载与安装
+
+前往 [GitHub Releases](https://github.com/Lllln/RPanel/releases/latest) 下载对应平台的预编译安装包：
+
+| 平台 | 下载文件 | 安装与使用 |
+| --- | --- | --- |
+| **Windows (x64)** | `RPanel-v*-windows-x64.zip` | 解压后直接双击运行 `rpanel.exe`（已静态链接运行时，无需安装依赖） |
+| **macOS (Apple Silicon)** | `RPanel-v*-macos-arm64.dmg` | 打开镜像将 `RPanel.app` 拖入「应用程序」 |
+| **macOS (Intel)** | `RPanel-v*-macos-x64.dmg` | 打开镜像将 `RPanel.app` 拖入「应用程序」 |
+
+> **macOS 首次启动提示**：
+> 1. 若因未签名公证提示「已损坏」或「无法验证开发者」，在终端执行 `xattr -cr /Applications/RPanel.app` 后即可正常打开。
+> 2. 启用右键长按与自动取词需在「系统设置 → 隐私与安全性 → 辅助功能」中授予 RPanel 权限。
+
 ## 核心功能
 
 - **多方式随时唤出**
@@ -66,7 +80,7 @@ cargo run --locked -p input-hook --bin hook-cli -- --hold-ms 300 --move-px 8
 cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets -- -D warnings
 
-# macOS 打包 -> dist/RPanel.app
+# macOS 打包 -> dist/RPanel.app 与 dist/RPanel-v*-macos-*.dmg
 ./scripts/build-macos.sh
 ```
 
@@ -77,3 +91,12 @@ Windows（需安装 Rust 与 MSVC C++ Build Tools）在 PowerShell 中执行：
 ```
 
 产物输出至 `target/x86_64-pc-windows-msvc/release/rpanel.exe` 与 `dist/rpanel-windows-x64.zip`。
+
+### 发布新版本（GitHub Releases）
+
+推送形如 `v0.1.0` 的版本标签会自动触发 [Release 工作流](.github/workflows/release.yml)，在云端并行构建 macOS（Apple Silicon + Intel）与 Windows（x64）安装包并自动发布到 Releases：
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
+```

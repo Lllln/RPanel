@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0). Leave empty to use v<Cargo.toml version>.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.tag }}" ]]; then
+            TAG="${{ inputs.tag }}"
+          else
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            TAG="v${PKG_VER:-0.1.0}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG}, version=${VERSION}"
+
+  build-macos:
+    needs: prepare
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure up-to-date stable Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup target add ${{ matrix.target }}
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Build macOS app bundle and DMG
+        run: |
+          chmod +x scripts/build-macos.sh
+          ./scripts/build-macos.sh \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.prepare.outputs.version }}"
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpanel-macos-${{ matrix.arch }}
+          path: dist/RPanel-v${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch }}.dmg
+          if-no-files-found: error
+
+  build-windows:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure up-to-date stable Rust toolchain
+        shell: pwsh
+        run: |
+          rustup update stable --no-self-update
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - name: Build Windows x64 zip
+        shell: pwsh
+        run: |
+          .\scripts\build-windows.ps1 -Version "${{ needs.prepare.outputs.version }}"
+
+      - name: Upload Windows zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rpanel-windows-x64
+          path: dist/RPanel-v${{ needs.prepare.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    needs: [prepare, build-macos, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## RPanel ${TAG}
+
+          ### 下载说明
+
+          | 平台 | 文件 | 说明 |
+          | --- | --- | --- |
+          | **Windows (x64)** | \`RPanel-v${VERSION}-windows-x64.zip\` | 解压后直接双击运行 \`rpanel.exe\`（已静态链接运行时，无需额外依赖） |
+          | **macOS (Apple Silicon / M1-M4)** | \`RPanel-v${VERSION}-macos-arm64.dmg\` | 打开镜像将 \`RPanel.app\` 拖入「应用程序」 |
+          | **macOS (Intel)** | \`RPanel-v${VERSION}-macos-x64.dmg\` | 打开镜像将 \`RPanel.app\` 拖入「应用程序」 |
+
+          ### macOS 首次启动提示
+
+          1. 由于尚未进行 Apple 开发者公证，若系统提示「已损坏」或「无法验证开发者」，在终端执行以下命令清除隔离属性后即可正常打开：
+             \`\`\`bash
+             xattr -cr /Applications/RPanel.app
+             \`\`\`
+          2. 启用全局右键长按与自动取词需在 **系统设置 → 隐私与安全性 → 辅助功能** 中勾选 **RPanel**。
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "RPanel ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes
+          fi

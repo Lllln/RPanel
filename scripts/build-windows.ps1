@@ -1,5 +1,10 @@
 #Requires -Version 5.1
 
+param(
+    [string]$Version = '',
+    [string]$ArchiveName = ''
+)
+
 $ErrorActionPreference = 'Stop'
 
 if ($env:OS -ne 'Windows_NT') {
@@ -11,7 +16,16 @@ $target = 'x86_64-pc-windows-msvc'
 $targetDir = Join-Path $projectRoot 'target'
 $exePath = Join-Path $targetDir "$target/release/rpanel.exe"
 $distDir = Join-Path $projectRoot 'dist'
-$archivePath = Join-Path $distDir 'rpanel-windows-x64.zip'
+
+if ([string]::IsNullOrWhiteSpace($ArchiveName)) {
+    if (-not [string]::IsNullOrWhiteSpace($Version)) {
+        $cleanVersion = $Version.TrimStart('v')
+        $ArchiveName = "RPanel-v$cleanVersion-windows-x64.zip"
+    } else {
+        $ArchiveName = 'rpanel-windows-x64.zip'
+    }
+}
+$archivePath = Join-Path $distDir $ArchiveName
 
 $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location -LiteralPath $projectRoot
