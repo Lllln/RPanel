@@ -31,16 +31,43 @@ pub enum JsonEngineError {
     Unescape(String),
 }
 
+/// Output of formatting or minifying JSON, including whether broken newlines were repaired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatResult {
+    pub text: String,
+    pub repaired_newlines: bool,
+}
+
 /// Pretty-print a JSON or JSON5 string with 2-space indentation.
 pub fn format_pretty(input: &str) -> Result<String, JsonEngineError> {
-    let value = parse_strict_or_loose(input)?;
-    serde_json::to_string_pretty(&value).map_err(|e| JsonEngineError::Serialize(e.to_string()))
+    format_pretty_detailed(input).map(|res| res.text)
+}
+
+/// Pretty-print a JSON or JSON5 string and report whether broken newlines had to be repaired.
+pub fn format_pretty_detailed(input: &str) -> Result<FormatResult, JsonEngineError> {
+    let (value, repaired_newlines) = parse_strict_or_loose(input)?;
+    let text = serde_json::to_string_pretty(&value)
+        .map_err(|e| JsonEngineError::Serialize(e.to_string()))?;
+    Ok(FormatResult {
+        text,
+        repaired_newlines,
+    })
 }
 
 /// Minify a JSON or JSON5 string to a compact single-line representation.
 pub fn minify(input: &str) -> Result<String, JsonEngineError> {
-    let value = parse_strict_or_loose(input)?;
-    serde_json::to_string(&value).map_err(|e| JsonEngineError::Serialize(e.to_string()))
+    minify_detailed(input).map(|res| res.text)
+}
+
+/// Minify a JSON or JSON5 string and report whether broken newlines had to be repaired.
+pub fn minify_detailed(input: &str) -> Result<FormatResult, JsonEngineError> {
+    let (value, repaired_newlines) = parse_strict_or_loose(input)?;
+    let text =
+        serde_json::to_string(&value).map_err(|e| JsonEngineError::Serialize(e.to_string()))?;
+    Ok(FormatResult {
+        text,
+        repaired_newlines,
+    })
 }
 
 /// Escape text into a JSON string literal (including surrounding quotes).
@@ -59,16 +86,22 @@ pub fn unescape_json_string(input: &str) -> Result<String, JsonEngineError> {
         .map_err(|e| JsonEngineError::Unescape(e.to_string()))
 }
 
-fn parse_strict_or_loose(input: &str) -> Result<serde_json::Value, JsonEngineError> {
+fn parse_strict_or_loose(input: &str) -> Result<(serde_json::Value, bool), JsonEngineError> {
     match serde_json::from_str::<serde_json::Value>(input) {
-        Ok(value) => Ok(value),
-        Err(strict_err) => json5::from_str::<serde_json::Value>(input).map_err(|_| {
-            JsonEngineError::InvalidJson {
+        Ok(value) => Ok((value, false)),
+        Err(strict_err) => {
+            if let Ok(value) = json5::from_str::<serde_json::Value>(input) {
+                return Ok((value, false));
+            }
+            if let Some(repaired) = parsers::json_loose::try_parse_detailed(input) {
+                return Ok((repaired.value, repaired.repaired_newlines));
+            }
+            Err(JsonEngineError::InvalidJson {
                 line: strict_err.line(),
                 column: strict_err.column(),
                 message: strict_err.to_string(),
-            }
-        }),
+            })
+        }
     }
 }
 
@@ -247,5 +280,111 @@ Set-Cookie: b=2
             }
             other => panic!("expected invalid JSON status, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn valid_json_does_not_trigger_newline_repair() {
+        let input = "{\n  \"msg\": \"line1\\nline2\",\n  \"ok\": true\n}";
+        let res = convert_to_json(input);
+        assert_eq!(res.source_format, SourceFormat::Json);
+        assert!(!res.repaired_newlines);
+        assert_eq!(res.value, json!({"msg": "line1\nline2", "ok": true}));
+
+        let pretty = format_pretty_detailed(input).unwrap();
+        assert!(!pretty.repaired_newlines);
+    }
+
+    #[test]
+    fn repairs_hard_wrapped_newlines_inside_strings_and_keys() {
+        let wrapped = "{\n  \"user_\nname\": \"alice\",\n  \"url\": \"https://example.com/very/long/\r\npath/to/resource\"\n}";
+        let res = convert_to_json(wrapped);
+        assert_eq!(res.source_format, SourceFormat::Json);
+        assert!(res.repaired_newlines);
+        assert_eq!(
+            res.value,
+            json!({
+                "user_name": "alice",
+                "url": "https://example.com/very/long/path/to/resource"
+            })
+        );
+    }
+
+    #[test]
+    fn repairs_split_escape_sequences_inside_strings() {
+        let split_quote = "{\"msg\": \"say \\\n\"hi\\\"\", \"char\": \"\\u4e\r\n2d\"}";
+        let res = convert_to_json(split_quote);
+        assert_eq!(res.source_format, SourceFormat::Json);
+        assert!(res.repaired_newlines);
+        assert_eq!(res.value, json!({"msg": "say \"hi\"", "char": "中"}));
+    }
+
+    #[test]
+    fn repairs_hard_wrapped_tokens_outside_strings() {
+        let wrapped = "{\"id\": 12345\n6789, \"price\": 99.\r\n95, \"ok\": tr\nue, \"deleted\": fa\nlse, \"extra\": nu\nll}";
+        let res = convert_to_json(wrapped);
+        assert_eq!(res.source_format, SourceFormat::Json);
+        assert!(res.repaired_newlines);
+        assert_eq!(
+            res.value,
+            json!({
+                "id": 123456789,
+                "price": 99.95,
+                "ok": true,
+                "deleted": false,
+                "extra": null
+            })
+        );
+    }
+
+    #[test]
+    fn repairs_json5_without_swallowing_line_comments() {
+        let wrapped = "{\n  // keep this comment's line ending\n  \"ok\": tr\nue,\n  \"note\": 'hello\nworld',\n}";
+        let res = convert_to_json(wrapped);
+        assert_eq!(res.source_format, SourceFormat::Json5);
+        assert!(res.repaired_newlines);
+        assert_eq!(res.value, json!({"ok": true, "note": "helloworld"}));
+    }
+
+    #[test]
+    fn repairs_double_encoded_json_with_broken_newlines() {
+        let outer_broken = "\"{\\\"user\\\": \\\"ali\nce\\\", \\\"id\\\": 42}\"";
+        let res = convert_to_json(outer_broken);
+        assert_eq!(res.source_format, SourceFormat::Json);
+        assert!(res.repaired_newlines);
+        assert_eq!(res.value, json!({"user": "alice", "id": 42}));
+
+        let inner_broken = r#""{\"msg\": \"hello\nworld\"}""#;
+        let inner_res = convert_to_json(inner_broken);
+        assert_eq!(inner_res.source_format, SourceFormat::Json);
+        assert!(inner_res.repaired_newlines);
+        assert_eq!(inner_res.value, json!({"msg": "helloworld"}));
+    }
+
+    #[test]
+    fn does_not_falsely_parse_plain_text_starting_with_brace_or_quote() {
+        let quoted_text = "\"just a quoted\nparagraph of prose\"";
+        let res = convert_to_json(quoted_text);
+        assert_eq!(res.source_format, SourceFormat::PlainText);
+        assert!(!res.repaired_newlines);
+
+        let broken_brace = "{not really json\nat all";
+        let res2 = convert_to_json(broken_brace);
+        assert_eq!(res2.source_format, SourceFormat::PlainText);
+        assert!(!res2.repaired_newlines);
+    }
+
+    #[test]
+    fn format_and_minify_repair_hard_wrapped_json() {
+        let broken = "{\"url\": \"https://example.com/\napi\", \"ok\": tr\nue}";
+        let pretty = format_pretty_detailed(broken).unwrap();
+        assert!(pretty.repaired_newlines);
+        assert_eq!(
+            pretty.text,
+            "{\n  \"url\": \"https://example.com/api\",\n  \"ok\": true\n}"
+        );
+
+        let compact = minify_detailed(broken).unwrap();
+        assert!(compact.repaired_newlines);
+        assert_eq!(compact.text, r#"{"url":"https://example.com/api","ok":true}"#);
     }
 }

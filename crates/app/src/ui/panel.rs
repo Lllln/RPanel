@@ -173,7 +173,10 @@ impl FloatingPanel {
         let (source_format, initial_text, initial_feedback) = match init_content {
             PanelInitContent::Raw(Some(raw)) if !raw.trim().is_empty() => {
                 let converted = json_engine::convert_to_json(&raw);
-                (converted.source_format, converted.formatted, None)
+                let feedback = converted
+                    .repaired_newlines
+                    .then(|| PanelFeedback::info("已修复断行"));
+                (converted.source_format, converted.formatted, feedback)
             }
             PanelInitContent::Raw(_) => (SourceFormat::Json, String::new(), None),
             PanelInitContent::RestoredDraft {
@@ -389,8 +392,15 @@ impl FloatingPanel {
 
     fn apply_pretty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.current_text(cx);
-        match json_engine::format_pretty(&text) {
-            Ok(pretty) => self.replace_editor_text(pretty, "已格式化", window, cx),
+        match json_engine::format_pretty_detailed(&text) {
+            Ok(pretty) => {
+                let msg = if pretty.repaired_newlines {
+                    "已格式化 · 已修复断行"
+                } else {
+                    "已格式化"
+                };
+                self.replace_editor_text(pretty.text, msg, window, cx);
+            }
             Err(err) => {
                 self.set_error_feedback(format!("格式化失败：{}", format_engine_error(&err)), cx);
             }
@@ -399,8 +409,15 @@ impl FloatingPanel {
 
     fn apply_minify(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.current_text(cx);
-        match json_engine::minify(&text) {
-            Ok(compact) => self.replace_editor_text(compact, "已压缩", window, cx),
+        match json_engine::minify_detailed(&text) {
+            Ok(compact) => {
+                let msg = if compact.repaired_newlines {
+                    "已压缩 · 已修复断行"
+                } else {
+                    "已压缩"
+                };
+                self.replace_editor_text(compact.text, msg, window, cx);
+            }
             Err(err) => {
                 self.set_error_feedback(format!("压缩失败：{}", format_engine_error(&err)), cx);
             }
@@ -435,7 +452,12 @@ impl FloatingPanel {
             Ok(raw) => {
                 let converted = json_engine::convert_to_json(&raw);
                 self.doc.source_format = converted.source_format;
-                self.replace_editor_text(converted.formatted, "已载入", window, cx);
+                let msg = if converted.repaired_newlines {
+                    "已载入 · 已修复断行"
+                } else {
+                    "已载入"
+                };
+                self.replace_editor_text(converted.formatted, msg, window, cx);
             }
             Err(_) => {
                 self.set_error_feedback("剪贴板为空，无法载入内容", cx);

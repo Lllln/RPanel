@@ -35,15 +35,21 @@ pub struct ConvertResult {
     pub source_format: SourceFormat,
     pub value: Value,
     pub formatted: String,
+    pub repaired_newlines: bool,
 }
 
 /// Convert arbitrary text into canonical formatted JSON using the heuristic parser chain.
 pub fn convert_to_json(input: &str) -> ConvertResult {
-    let (source_format, value) = parsers::json_loose::try_parse(input)
-        .or_else(|| parsers::table::try_parse(input))
-        .or_else(|| parsers::kv::try_parse(input))
-        .or_else(|| parsers::query::try_parse(input))
-        .unwrap_or_else(|| parsers::fallback::wrap_plain_text(input));
+    let (source_format, value, repaired_newlines) =
+        if let Some(res) = parsers::json_loose::try_parse_detailed(input) {
+            (res.source_format, res.value, res.repaired_newlines)
+        } else {
+            let (fmt, val) = parsers::table::try_parse(input)
+                .or_else(|| parsers::kv::try_parse(input))
+                .or_else(|| parsers::query::try_parse(input))
+                .unwrap_or_else(|| parsers::fallback::wrap_plain_text(input));
+            (fmt, val, false)
+        };
 
     let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
 
@@ -51,5 +57,6 @@ pub fn convert_to_json(input: &str) -> ConvertResult {
         source_format,
         value,
         formatted,
+        repaired_newlines,
     }
 }
