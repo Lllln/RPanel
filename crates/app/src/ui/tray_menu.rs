@@ -1,17 +1,24 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
 use gpui_kit::component::{Icon, StyledExt};
 use gpui_kit::{
-    App, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window, actions, div,
-    px, rgb, svg,
+    App, Context, FocusHandle, Focusable, Image, ImageFormat, InteractiveElement, IntoElement,
+    KeyBinding, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Window, actions, div, img, px, rgb, svg,
 };
 use input_hook::DismissWatchGuard;
 
 use crate::tray::{THRESHOLD_PRESETS_MS, TrayCommand};
 use crate::ui::panel::palette;
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icon-64.png");
+
+fn app_icon_image() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    Arc::clone(ICON.get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, APP_ICON_PNG.to_vec()))))
+}
 
 const CLIPBOARD_CODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m10 12-2 2 2 2"/><path d="m14 12 2 2-2 2"/></svg>"#;
 
@@ -217,15 +224,10 @@ impl Render for TrayMenu {
                     .items_center()
                     .gap(px(7.0))
                     .child(
-                        div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(5.0))
-                            .bg(rgb(palette::ACCENT_TINT))
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(rgb(palette::ACCENT))
-                            .child("{}"),
+                        img(app_icon_image())
+                            .size(px(22.0))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
                     )
                     .child(
                         div()
