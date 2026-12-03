@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod autostart;
 mod placement;
 mod state;
 mod tray;
@@ -231,6 +232,7 @@ fn main() {
                 settings: AppSettings {
                     hook_enabled: true,
                     hotkey_enabled: hotkey_active,
+                    auto_start: autostart::is_enabled(),
                     hold_duration: initial_config.hold_duration,
                 },
                 active_menu: None,
@@ -515,6 +517,11 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
             info!(enabled = next, "toggled global Ctrl+Alt+Space hotkey");
             false
         }
+        TrayCommand::SyncAutoStart(enabled) => {
+            cx.global_mut::<AppRuntime>().settings.auto_start = enabled;
+            info!(enabled, "updated launch-at-login setting");
+            false
+        }
         TrayCommand::SetHoldMs(ms) => {
             let duration = Duration::from_millis(ms);
             {
@@ -742,10 +749,13 @@ fn open_tray_menu(anchor: Option<ScreenRect>, cx: &mut App) {
         let runtime = cx.global_mut::<AppRuntime>();
         let prev_menu = runtime.active_menu.take();
         let prev_tray = runtime.active_tray_menu.take();
+        runtime.settings.auto_start = autostart::is_enabled();
         let state = TrayMenuState {
             hook_enabled: runtime.settings.hook_enabled,
             hotkey_available: runtime.hotkey_handle.is_some(),
             hotkey_enabled: runtime.settings.hotkey_enabled,
+            auto_start_available: autostart::is_supported(),
+            auto_start_enabled: runtime.settings.auto_start,
             hold_ms: runtime.settings.hold_duration.as_millis() as u64,
         };
         let tx = runtime.tray_cmd_tx.clone();

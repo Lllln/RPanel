@@ -19,6 +19,7 @@ pub enum TrayCommand {
     OpenFromClipboard,
     ToggleEnabled,
     ToggleHotkey,
+    SyncAutoStart(bool),
     SetHoldMs(u64),
     MenuClosed,
     Quit,

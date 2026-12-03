@@ -9,7 +9,9 @@ use gpui_kit::{
     Subscription, Window, actions, div, img, px, rgb, svg,
 };
 use input_hook::DismissWatchGuard;
+use tracing::warn;
 
+use crate::autostart;
 use crate::tray::{THRESHOLD_PRESETS_MS, TrayCommand};
 use crate::ui::panel::palette;
 
@@ -41,6 +43,8 @@ const CLIPBOARD_CODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" wi
 const MOUSE_HOLD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></svg>"#;
 
 const KEYBOARD_SHORTCUT_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/></svg>"#;
+
+const AUTOSTART_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0"/><path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></svg>"#;
 
 const INFO_CIRCLE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>"#;
 
@@ -75,6 +79,8 @@ pub struct TrayMenuState {
     pub hook_enabled: bool,
     pub hotkey_available: bool,
     pub hotkey_enabled: bool,
+    pub auto_start_available: bool,
+    pub auto_start_enabled: bool,
     pub hold_ms: u64,
 }
 
@@ -146,6 +152,26 @@ impl TrayMenu {
         }
         self.state.hotkey_enabled = !self.state.hotkey_enabled;
         let _ = self.command_tx.send(TrayCommand::ToggleHotkey);
+        cx.notify();
+    }
+
+    fn toggle_auto_start(&mut self, cx: &mut Context<Self>) {
+        if !self.state.auto_start_available {
+            return;
+        }
+        let next = !self.state.auto_start_enabled;
+        match autostart::set_enabled(next) {
+            Ok(()) => {
+                self.state.auto_start_enabled = next;
+                let _ = self.command_tx.send(TrayCommand::SyncAutoStart(next));
+            }
+            Err(err) => {
+                warn!(enabled = next, "failed to update launch-at-login: {err}");
+                let actual = autostart::is_enabled();
+                self.state.auto_start_enabled = actual;
+                let _ = self.command_tx.send(TrayCommand::SyncAutoStart(actual));
+            }
+        }
         cx.notify();
     }
 
@@ -475,13 +501,78 @@ impl TrayMenu {
             )
         };
 
+        let auto_start_available = self.state.auto_start_available;
+        let autostart_row = div()
+            .id("tray-menu-toggle-autostart")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        Icon::empty()
+                            .data(AUTOSTART_SVG)
+                            .size(px(15.0))
+                            .text_color(rgb(
+                                if auto_start_available && self.state.auto_start_enabled {
+                                    palette::INK_PRIMARY
+                                } else {
+                                    palette::INK_TERTIARY
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(rgb(if auto_start_available {
+                                palette::INK_PRIMARY
+                            } else {
+                                palette::INK_TERTIARY
+                            }))
+                            .child("开机自启动"),
+                    ),
+            );
+
+        let autostart_row = if auto_start_available {
+            autostart_row
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
+                .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_auto_start(cx);
+                }))
+                .child(render_toggle_switch(self.state.auto_start_enabled))
+        } else {
+            autostart_row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(rgb(palette::PILL_BG))
+                    .text_xs()
+                    .text_color(rgb(palette::INK_TERTIARY))
+                    .child("不可用"),
+            )
+        };
+
         let toggles_section = div()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .p(px(6.0))
             .child(hook_row)
-            .child(hotkey_row);
+            .child(hotkey_row)
+            .child(autostart_row);
 
         let active_ms = self.state.hold_ms;
         let threshold_caption = if active_ms == 300 {

@@ -89,6 +89,7 @@ pub struct PanelDraftSnapshot {
 pub struct AppSettings {
     pub hook_enabled: bool,
     pub hotkey_enabled: bool,
+    pub auto_start: bool,
     pub hold_duration: Duration,
 }
 
@@ -97,6 +98,7 @@ impl Default for AppSettings {
         Self {
             hook_enabled: true,
             hotkey_enabled: true,
+            auto_start: false,
             hold_duration: Duration::from_millis(300),
         }
     }
