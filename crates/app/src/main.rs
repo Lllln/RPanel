@@ -305,7 +305,7 @@ fn main() {
                     r#"{
   "app": "RPanel",
   "engine": "GPUI + gpui-component",
-  "features": ["Right-Click Hold", "Smart JSONify", "Geek Smart Cards", "Pin Floating Panel"],
+  "features": ["Right-Click Hold", "Smart JSONify", "Smart Insight Cards", "Pin Floating Panel"],
   "ready": true
 }"#
                     .to_string()

@@ -1,4 +1,4 @@
-//! Geek-oriented smart text detectors for instant cursor-side insight cards.
+//! Smart text detectors for instant cursor-side insight cards.
 //!
 //! Pure-Rust, zero-network detectors covering Unix timestamps, date strings, JWT tokens,
 //! CSS/hex colors, IPv4 CIDRs, 5-field Cron expressions, radix literals, Unicode escapes,

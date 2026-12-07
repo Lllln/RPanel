@@ -39,7 +39,7 @@ pub struct OpenEditorRequest {
 const MENU_BLUR_GRACE: Duration = Duration::from_millis(260);
 
 /// Minimal Apple-style floating quick-action menu near the cursor.
-/// Automatically surfaces a direct geek-oriented smart insight card (timestamp, date, JWT,
+/// Automatically surfaces a direct smart insight card (timestamp, date, JWT,
 /// color, CIDR, Cron, radix, Unicode/URL/Base64) when the selection matches a known pattern.
 pub struct QuickActionMenu {
     focus_handle: FocusHandle,

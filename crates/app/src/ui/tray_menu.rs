@@ -1005,7 +1005,7 @@ impl TrayMenu {
                 div()
                     .text_xs()
                     .text_color(rgb(palette::INK_SECONDARY))
-                    .child("轻量级桌面悬浮 JSON 与极客效率工具"),
+                    .child("轻量级桌面悬浮 JSON 与效率工具"),
             );
 
         let info_card = div()
