@@ -22,6 +22,7 @@ use crossbeam_channel::{Sender, unbounded};
 use tracing::{debug, error, info, warn};
 
 use crate::clipboard::{AutoCopyBaseline, CopyShortcutStep};
+use crate::edge_drag::MonitorRect;
 use crate::state_machine::{LongPressStateMachine, StateAction};
 use crate::worker::{PlatformActions, WorkerCommand, capture_or_none, spawn_worker};
 use crate::{
@@ -78,6 +79,22 @@ impl PlatformActions for MacActions {
         auto_copy_baseline: Option<AutoCopyBaseline>,
     ) -> CaptureResult {
         capture_or_none(capture_selection_with_baseline(auto_copy_baseline))
+    }
+
+    fn monitor_work_area_at(&self, pos: ScreenPoint) -> Option<MonitorRect> {
+        macos_monitor_rect_at(pos)
+    }
+
+    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<i64> {
+        Some(macos_drag_pasteboard_change_count())
+    }
+
+    fn is_live_file_drag(&self, baseline: Option<i64>) -> bool {
+        macos_is_new_file_drag(baseline)
+    }
+
+    fn is_file_drag_active(&self, baseline: Option<i64>) -> bool {
+        macos_is_new_file_drag(baseline)
     }
 }
 
@@ -157,6 +174,8 @@ fn run_event_tap_loop(
 
     let events_of_interest = vec![
         CGEventType::LeftMouseDown,
+        CGEventType::LeftMouseDragged,
+        CGEventType::LeftMouseUp,
         CGEventType::OtherMouseDown,
         CGEventType::RightMouseDown,
         CGEventType::RightMouseUp,
@@ -248,8 +267,33 @@ fn handle_cg_event(
     let pos = ScreenPoint::new(loc.x.round() as i32, loc.y.round() as i32);
     let now = Instant::now();
 
-    if matches!(event_type, CGEventType::LeftMouseDown) {
-        let _ = cmd_tx.send(WorkerCommand::LeftMouseDown { at: now });
+    match event_type {
+        CGEventType::LeftMouseDown => {
+            control.set_left_dragging(true);
+            let _ = cmd_tx.send(WorkerCommand::LeftMouseDown {
+                position: pos,
+                at: now,
+            });
+        }
+        CGEventType::LeftMouseDragged => {
+            if control.is_shelf_enabled() && control.is_left_dragging() {
+                let _ = cmd_tx.send(WorkerCommand::LeftDragMove {
+                    position: pos,
+                    edge: control.shelf_edge(),
+                    at: now,
+                });
+            }
+            return CallbackResult::Keep;
+        }
+        CGEventType::LeftMouseUp => {
+            let was_dragging = control.is_left_dragging();
+            control.set_left_dragging(false);
+            if was_dragging && control.is_shelf_enabled() {
+                let _ = cmd_tx.send(WorkerCommand::LeftMouseUp { position: pos });
+            }
+            return CallbackResult::Keep;
+        }
+        _ => {}
     }
 
     if matches!(
@@ -304,6 +348,53 @@ fn is_in_macos_menu_bar(pos: ScreenPoint) -> bool {
         && px < bounds.origin.x + bounds.size.width
         && py >= bounds.origin.y
         && py < bounds.origin.y + 38.0
+}
+
+fn macos_monitor_rect_at(pos: ScreenPoint) -> Option<MonitorRect> {
+    use core_graphics::display::CGDisplay;
+
+    let px = f64::from(pos.x);
+    let py = f64::from(pos.y);
+    let displays = CGDisplay::active_displays().unwrap_or_default();
+    let chosen = displays
+        .into_iter()
+        .map(|id| CGDisplay::new(id).bounds())
+        .find(|b| {
+            px >= b.origin.x
+                && px < b.origin.x + b.size.width
+                && py >= b.origin.y
+                && py < b.origin.y + b.size.height
+        })
+        .unwrap_or_else(|| CGDisplay::main().bounds());
+
+    Some(MonitorRect {
+        x: chosen.origin.x.round() as i32,
+        y: chosen.origin.y.round() as i32,
+        width: chosen.size.width.round() as i32,
+        height: chosen.size.height.round() as i32,
+    })
+}
+
+fn macos_drag_pasteboard_change_count() -> i64 {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
+
+    let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+    drag_pb.changeCount() as i64
+}
+
+fn macos_is_new_file_drag(baseline: Option<i64>) -> bool {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL};
+    use objc2_foundation::NSArray;
+
+    let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+    let current_count = drag_pb.changeCount() as i64;
+    if let Some(base) = baseline
+        && current_count == base
+    {
+        return false;
+    }
+    let desired = unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) };
+    drag_pb.availableTypeFromArray(&desired).is_some()
 }
 
 fn dispatch_action(

@@ -25,14 +25,15 @@ use gpui_kit::{
 };
 use input_hook::{
     GlobalHotkeyEvent, GlobalHotkeyHandle, HookConfig, HookControl, HookError, HookEvent,
-    HookHandle, ScreenPoint, SingleInstanceGuard,
+    HookHandle, ScreenPoint, ShelfEdge, SingleInstanceGuard,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::placement::{
-    ScreenRect, resolve_panel_placement, resolve_quick_menu_placement, resolve_tray_menu_placement,
+    ScreenRect, resolve_panel_placement, resolve_quick_menu_placement,
+    resolve_shelf_hint_placement, resolve_shelf_placement, resolve_tray_menu_placement,
 };
 use crate::state::{AppSettings, PanelDraftSnapshot};
 use crate::tray::{TrayCommand, TrayController, TrayIconClick};
@@ -42,6 +43,7 @@ use crate::ui::panel::{
 use crate::ui::quick_menu::{
     OpenEditorRequest, QuickActionMenu, register_quick_menu_keybindings,
 };
+use crate::ui::shelf::{FileShelf, ShelfDropHint, ShelfEditorRequest, register_shelf_keybindings};
 use crate::ui::tray_menu::{TrayMenu, TrayMenuState, register_tray_menu_keybindings};
 
 #[derive(Clone)]
@@ -56,6 +58,8 @@ struct AppRuntime {
     settings: AppSettings,
     active_menu: Option<TrackedWindow>,
     active_tray_menu: Option<TrackedWindow>,
+    active_shelf: Option<(AnyWindowHandle, Entity<FileShelf>)>,
+    active_shelf_hint: Option<AnyWindowHandle>,
     tray_menu_dismissed_at: Arc<Mutex<Option<Instant>>>,
     suppress_next_tray_up: bool,
     active_panels: Vec<TrackedWindow>,
@@ -63,6 +67,8 @@ struct AppRuntime {
     tray_cmd_tx: Sender<TrayCommand>,
     open_editor_tx: Sender<OpenEditorRequest>,
     new_panel_tx: Sender<()>,
+    shelf_editor_tx: Sender<ShelfEditorRequest>,
+    shelf_hint_drop_tx: Sender<Vec<std::path::PathBuf>>,
     tray: Option<TrayController>,
     hook_control: Option<Arc<HookControl>>,
     hotkey_handle: Option<GlobalHotkeyHandle>,
@@ -76,6 +82,8 @@ struct LaunchArgs {
     preview: bool,
     preview_menu: bool,
     preview_tray_menu: bool,
+    preview_shelf: bool,
+    preview_shelf_hint: bool,
     preview_text: Option<String>,
     hold_ms: u64,
 }
@@ -84,6 +92,8 @@ fn parse_args() -> LaunchArgs {
     let mut preview = false;
     let mut preview_menu = false;
     let mut preview_tray_menu = false;
+    let mut preview_shelf = false;
+    let mut preview_shelf_hint = false;
     let mut preview_text = None;
     let mut hold_ms = 300u64;
     let mut args = env::args().skip(1);
@@ -92,6 +102,8 @@ fn parse_args() -> LaunchArgs {
             "--preview" => preview = true,
             "--preview-menu" => preview_menu = true,
             "--preview-tray-menu" => preview_tray_menu = true,
+            "--preview-shelf" => preview_shelf = true,
+            "--preview-shelf-hint" => preview_shelf_hint = true,
             "--preview-text" => {
                 preview_text = args.next();
             }
@@ -107,6 +119,8 @@ fn parse_args() -> LaunchArgs {
         preview,
         preview_menu,
         preview_tray_menu,
+        preview_shelf,
+        preview_shelf_hint,
         preview_text,
         hold_ms,
     }
@@ -162,6 +176,14 @@ fn main() {
     };
 
     let args = parse_args();
+    let _ = std::thread::Builder::new()
+        .name("rpanel-shelf-cleanup".into())
+        .spawn(|| {
+            let removed = file_shelf::cleanup_stale_archives();
+            if removed > 0 {
+                info!(removed, "cleaned up stale temporary shelf archives");
+            }
+        });
     let initial_config = HookConfig {
         hold_duration: Duration::from_millis(args.hold_ms),
         ..HookConfig::default()
@@ -176,12 +198,15 @@ fn main() {
             Theme::change(ThemeMode::Light, None, cx);
             register_keybindings(cx);
             register_quick_menu_keybindings(cx);
+            register_shelf_keybindings(cx);
             register_tray_menu_keybindings(cx);
 
             let (tray_click_tx, tray_click_rx) = unbounded::<TrayIconClick>();
             let (tray_tx, tray_rx) = unbounded::<TrayCommand>();
             let (open_editor_tx, open_editor_rx) = unbounded::<OpenEditorRequest>();
             let (new_panel_tx, new_panel_rx) = unbounded::<()>();
+            let (shelf_editor_tx, shelf_editor_rx) = unbounded::<ShelfEditorRequest>();
+            let (shelf_hint_drop_tx, shelf_hint_drop_rx) = unbounded::<Vec<std::path::PathBuf>>();
 
             let (hotkey_handle, hotkey_rx) = match input_hook::start_global_hotkey() {
                 Ok(handle) => {
@@ -234,9 +259,13 @@ fn main() {
                     hotkey_enabled: hotkey_active,
                     auto_start: autostart::is_enabled(),
                     hold_duration: initial_config.hold_duration,
+                    shelf_enabled: true,
+                    shelf_edge: ShelfEdge::Right,
                 },
                 active_menu: None,
                 active_tray_menu: None,
+                active_shelf: None,
+                active_shelf_hint: None,
                 tray_menu_dismissed_at: Arc::new(Mutex::new(None)),
                 suppress_next_tray_up: false,
                 active_panels: Vec::new(),
@@ -244,6 +273,8 @@ fn main() {
                 tray_cmd_tx: tray_tx,
                 open_editor_tx,
                 new_panel_tx,
+                shelf_editor_tx,
+                shelf_hint_drop_tx,
                 tray,
                 hook_control,
                 hotkey_handle,
@@ -253,6 +284,12 @@ fn main() {
 
             if args.preview_tray_menu {
                 open_tray_menu(None, cx);
+            } else if args.preview_shelf_hint {
+                let edge = cx.global::<AppRuntime>().settings.shelf_edge;
+                open_shelf_hint(None, edge, cx);
+            } else if args.preview_shelf {
+                let edge = cx.global::<AppRuntime>().settings.shelf_edge;
+                open_file_shelf(Vec::new(), None, edge, true, false, cx);
             } else if args.preview_menu {
                 let text = args
                     .preview_text
@@ -312,12 +349,24 @@ fn main() {
                         pending_new_panels += 1;
                     }
 
+                    let mut pending_shelf_editors = Vec::new();
+                    while let Ok(req) = shelf_editor_rx.try_recv() {
+                        pending_shelf_editors.push(req);
+                    }
+
+                    let mut pending_hint_drops = Vec::new();
+                    while let Ok(paths) = shelf_hint_drop_rx.try_recv() {
+                        pending_hint_drops.push(paths);
+                    }
+
                     if pending_tray_clicks.is_empty()
                         && pending_tray.is_empty()
                         && pending_hooks.is_empty()
                         && pending_hotkeys.is_empty()
                         && pending_opens.is_empty()
                         && pending_new_panels == 0
+                        && pending_shelf_editors.is_empty()
+                        && pending_hint_drops.is_empty()
                     {
                         continue;
                     }
@@ -354,6 +403,14 @@ fn main() {
                                 false,
                                 cx,
                             );
+                        }
+                        for req in pending_shelf_editors {
+                            handle_shelf_editor_request(req, cx);
+                        }
+                        for paths in pending_hint_drops {
+                            let edge = cx.global::<AppRuntime>().settings.shelf_edge;
+                            cx.global_mut::<AppRuntime>().active_shelf_hint = None;
+                            open_file_shelf(paths, None, edge, true, false, cx);
                         }
                         false
                     });
@@ -493,6 +550,12 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
             open_floating_panel(content, None, true, true, cx);
             false
         }
+        TrayCommand::OpenFileShelf => {
+            let edge = cx.global::<AppRuntime>().settings.shelf_edge;
+            close_shelf_hint(cx);
+            open_file_shelf(Vec::new(), None, edge, true, false, cx);
+            false
+        }
         TrayCommand::ToggleEnabled => {
             let next = {
                 let runtime = cx.global_mut::<AppRuntime>();
@@ -515,6 +578,29 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
                 runtime.settings.hotkey_enabled
             };
             info!(enabled = next, "toggled global Ctrl+Alt+Space hotkey");
+            false
+        }
+        TrayCommand::ToggleShelf => {
+            let next = {
+                let runtime = cx.global_mut::<AppRuntime>();
+                runtime.settings.shelf_enabled = !runtime.settings.shelf_enabled;
+                if let Some(ctrl) = &runtime.hook_control {
+                    ctrl.set_shelf_enabled(runtime.settings.shelf_enabled);
+                }
+                runtime.settings.shelf_enabled
+            };
+            info!(enabled = next, "toggled edge-drag file shelf");
+            false
+        }
+        TrayCommand::SetShelfEdge(edge) => {
+            {
+                let runtime = cx.global_mut::<AppRuntime>();
+                runtime.settings.shelf_edge = edge;
+                if let Some(ctrl) = &runtime.hook_control {
+                    ctrl.set_shelf_edge(edge);
+                }
+            }
+            info!(?edge, "updated file shelf dock edge");
             false
         }
         TrayCommand::SyncAutoStart(enabled) => {
@@ -639,6 +725,22 @@ fn handle_hook_event(event: HookEvent, cx: &mut App) {
         HookEvent::GlobalMouseDown { position, at } => {
             handle_global_mouse_down(position, at, cx);
         }
+        HookEvent::ShelfDragHintShow { position, edge } => {
+            if cx.global::<AppRuntime>().settings.shelf_enabled {
+                info!(?position, ?edge, "file drag detected; showing translucent drop hint");
+                open_shelf_hint(Some(position), edge, cx);
+            }
+        }
+        HookEvent::ShelfEdgeTriggered { position, edge } => {
+            if cx.global::<AppRuntime>().settings.shelf_enabled {
+                info!(?position, ?edge, "edge-drag summoned file shelf");
+                close_shelf_hint(cx);
+                open_file_shelf(Vec::new(), Some(position), edge, false, true, cx);
+            }
+        }
+        HookEvent::ShelfDragEnded { .. } => {
+            schedule_shelf_drag_end_cleanup(cx);
+        }
         HookEvent::PermissionRequired => {
             warn!("Accessibility permission required to intercept mouse events");
         }
@@ -757,6 +859,8 @@ fn open_tray_menu(anchor: Option<ScreenRect>, cx: &mut App) {
             auto_start_available: autostart::is_supported(),
             auto_start_enabled: runtime.settings.auto_start,
             hold_ms: runtime.settings.hold_duration.as_millis() as u64,
+            shelf_enabled: runtime.settings.shelf_enabled,
+            shelf_edge: runtime.settings.shelf_edge,
         };
         let tx = runtime.tray_cmd_tx.clone();
         let dismissed_at = Arc::clone(&runtime.tray_menu_dismissed_at);
@@ -1030,6 +1134,183 @@ fn dismiss_window(tracked: Option<TrackedWindow>, cx: &mut App) {
         let _ = tracked.handle.update(cx, |_, window, _| {
             window.remove_window();
         });
+    }
+}
+
+fn close_shelf_hint(cx: &mut App) {
+    if let Some(handle) = cx.global_mut::<AppRuntime>().active_shelf_hint.take() {
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    }
+}
+
+fn open_shelf_hint(cursor: Option<ScreenPoint>, edge: ShelfEdge, cx: &mut App) {
+    // When the full shelf drawer is already open and alive, no extra drop hint is needed.
+    let existing_shelf = cx
+        .global::<AppRuntime>()
+        .active_shelf
+        .as_ref()
+        .map(|(handle, _)| *handle);
+    if existing_shelf.is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok()) {
+        return;
+    }
+
+    let existing_hint = cx.global::<AppRuntime>().active_shelf_hint;
+    if existing_hint.is_some_and(|handle| handle.update(cx, |_, _, _| ()).is_ok()) {
+        return;
+    }
+
+    let drop_tx = cx.global::<AppRuntime>().shelf_hint_drop_tx.clone();
+    let (display_id, bounds) = resolve_shelf_hint_placement(cursor, edge, cx);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        focus: false,
+        show: true,
+        ..Default::default()
+    };
+
+    match open_floating_window(
+        options,
+        crate::ui::panel::palette::SURFACE_BG,
+        cx,
+        |rounded, _window, cx| cx.new(|_| ShelfDropHint::new(rounded, drop_tx)),
+    ) {
+        Ok((handle, _hint)) => {
+            cx.global_mut::<AppRuntime>().active_shelf_hint = Some(handle);
+        }
+        Err(err) => {
+            error!("Failed to open translucent shelf drop hint: {err:?}");
+        }
+    }
+}
+
+fn open_file_shelf(
+    initial_paths: Vec<std::path::PathBuf>,
+    cursor: Option<ScreenPoint>,
+    edge: ShelfEdge,
+    activate: bool,
+    opened_by_edge_drag: bool,
+    cx: &mut App,
+) {
+    // Reuse an existing live shelf window instead of spawning duplicates.
+    let existing = cx.global::<AppRuntime>().active_shelf.clone();
+    if let Some((handle, entity)) = existing {
+        let alive = handle
+            .update(cx, |_, window, cx| {
+                if !initial_paths.is_empty() {
+                    entity.update(cx, |shelf, cx| {
+                        shelf.add_paths(&initial_paths, cx);
+                    });
+                }
+                if activate {
+                    window.activate_window();
+                    cx.activate(true);
+                }
+            })
+            .is_ok();
+        if alive {
+            return;
+        }
+        cx.global_mut::<AppRuntime>().active_shelf = None;
+    }
+
+    let editor_tx = cx.global::<AppRuntime>().shelf_editor_tx.clone();
+    let (display_id, bounds) = resolve_shelf_placement(cursor, edge, cx);
+
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        kind: WindowKind::PopUp,
+        titlebar: None,
+        window_decorations: Some(WindowDecorations::Client),
+        is_movable: true,
+        is_resizable: false,
+        is_minimizable: false,
+        focus: activate,
+        show: true,
+        ..Default::default()
+    };
+
+    match open_floating_window(
+        options,
+        crate::ui::panel::palette::SURFACE_BG,
+        cx,
+        |rounded, _window, cx| {
+            cx.new(|cx| {
+                FileShelf::new(initial_paths, rounded, opened_by_edge_drag, editor_tx, cx)
+            })
+        },
+    ) {
+        Ok((handle, entity)) => {
+            cx.global_mut::<AppRuntime>().active_shelf = Some((handle, entity));
+            if activate {
+                cx.activate(true);
+            }
+        }
+        Err(err) => {
+            error!("Failed to open file shelf drawer: {err:?}");
+        }
+    }
+}
+
+/// Auto-dismiss the translucent drop hint shortly after the mouse button is released (giving
+/// GPUI's `on_drop` handler time to run first), and also close an empty edge-summoned shelf.
+fn schedule_shelf_drag_end_cleanup(cx: &mut App) {
+    cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(180))
+            .await;
+        cx.update(close_shelf_hint);
+
+        cx.background_executor()
+            .timer(Duration::from_millis(120))
+            .await;
+        cx.update(|cx| {
+            let Some((handle, entity)) = cx.global::<AppRuntime>().active_shelf.clone() else {
+                return;
+            };
+            let should_close = {
+                let shelf = entity.read(cx);
+                shelf.opened_by_edge_drag() && shelf.is_empty()
+            };
+            if should_close {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+                cx.global_mut::<AppRuntime>().active_shelf = None;
+            }
+        });
+    })
+    .detach();
+}
+
+fn handle_shelf_editor_request(req: ShelfEditorRequest, cx: &mut App) {
+    match req {
+        ShelfEditorRequest::OpenSingle(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                open_floating_panel(PanelInitContent::Raw(Some(text)), None, false, true, cx);
+            }
+            Err(err) => {
+                warn!(path = %path.display(), "failed to read shelf text file: {err}");
+            }
+        },
+        ShelfEditorRequest::ComparePair(first, second) => {
+            if let Ok(text_a) = std::fs::read_to_string(&first) {
+                open_floating_panel(PanelInitContent::Raw(Some(text_a)), None, true, false, cx);
+            }
+            if let Ok(text_b) = std::fs::read_to_string(&second) {
+                open_floating_panel(PanelInitContent::Raw(Some(text_b)), None, true, false, cx);
+            }
+        }
     }
 }
 

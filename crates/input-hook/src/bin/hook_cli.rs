@@ -75,6 +75,21 @@ fn main() {
                 }
             }
             HookEvent::GlobalMouseDown { .. } => {}
+            HookEvent::ShelfEdgeTriggered { position, edge } => {
+                println!(
+                    "\n[SHELF EDGE] edge={edge:?} pos=({}, {})",
+                    position.x, position.y
+                );
+            }
+            HookEvent::ShelfDragHintShow { position, edge } => {
+                println!(
+                    "\n[SHELF HINT SHOW] edge={edge:?} pos=({}, {})",
+                    position.x, position.y
+                );
+            }
+            HookEvent::ShelfDragEnded { position } => {
+                println!("[SHELF DRAG END] pos=({}, {})", position.x, position.y);
+            }
             HookEvent::PermissionRequired => {
                 eprintln!("[WARN] OS accessibility permission is required.");
             }

@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use input_hook::ShelfEdge;
 use json_engine::{SmartInsight, SourceFormat, ValidationStatus};
 
 /// Severity of transient user feedback shown in the floating JSON panel.
@@ -91,6 +92,8 @@ pub struct AppSettings {
     pub hotkey_enabled: bool,
     pub auto_start: bool,
     pub hold_duration: Duration,
+    pub shelf_enabled: bool,
+    pub shelf_edge: ShelfEdge,
 }
 
 impl Default for AppSettings {
@@ -100,6 +103,8 @@ impl Default for AppSettings {
             hotkey_enabled: true,
             auto_start: false,
             hold_duration: Duration::from_millis(300),
+            shelf_enabled: true,
+            shelf_edge: ShelfEdge::Right,
         }
     }
 }

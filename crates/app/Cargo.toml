@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 crossbeam-channel.workspace = true
+file-shelf.workspace = true
 gpui-kit.workspace = true
 input-hook.workspace = true
 json-engine.workspace = true

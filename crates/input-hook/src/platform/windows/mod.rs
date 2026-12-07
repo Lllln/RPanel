@@ -22,7 +22,9 @@ use windows::Win32::Graphics::Dwm::{
     DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWCP_DONOTROUND,
     DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DwmSetWindowAttribute,
 };
-use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Diagnostics::Debug::{
@@ -44,11 +46,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
     HC_ACTION, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WindowFromPoint,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+    WindowFromPoint,
 };
 
 use crate::clipboard::{AutoCopyBaseline, CopyShortcutStep};
+use crate::edge_drag::MonitorRect;
 use crate::state_machine::{LongPressStateMachine, StateAction};
 use crate::worker::{PlatformActions, WorkerCommand, capture_or_none, spawn_worker};
 use crate::{
@@ -108,6 +112,22 @@ impl PlatformActions for WinActions {
         auto_copy_baseline: Option<AutoCopyBaseline>,
     ) -> CaptureResult {
         capture_or_none(capture_selection_with_baseline(auto_copy_baseline))
+    }
+
+    fn monitor_work_area_at(&self, pos: ScreenPoint) -> Option<MonitorRect> {
+        win_monitor_work_area_at(pos)
+    }
+
+    fn drag_start_baseline(&self, down_at: ScreenPoint) -> Option<i64> {
+        if win_is_file_manager_or_desktop_at(down_at) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    fn is_live_file_drag(&self, baseline: Option<i64>) -> bool {
+        baseline == Some(1)
     }
 }
 
@@ -268,7 +288,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         msg_id,
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN
     );
-    if !is_mouse_down && !matches!(msg_id, WM_RBUTTONUP | WM_MOUSEMOVE) {
+    if !is_mouse_down && !matches!(msg_id, WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEMOVE) {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
@@ -282,7 +302,27 @@ unsafe extern "system" fn low_level_mouse_proc(
         };
 
         if msg_id == WM_LBUTTONDOWN {
-            let _ = ctx.cmd_tx.send(WorkerCommand::LeftMouseDown { at: now });
+            ctx.control.set_left_dragging(true);
+            let _ = ctx.cmd_tx.send(WorkerCommand::LeftMouseDown {
+                position: pos,
+                at: now,
+            });
+        } else if msg_id == WM_LBUTTONUP {
+            let was_dragging = ctx.control.is_left_dragging();
+            ctx.control.set_left_dragging(false);
+            if was_dragging && ctx.control.is_shelf_enabled() {
+                let _ = ctx.cmd_tx.send(WorkerCommand::LeftMouseUp { position: pos });
+            }
+            return false;
+        } else if msg_id == WM_MOUSEMOVE
+            && ctx.control.is_shelf_enabled()
+            && ctx.control.is_left_dragging()
+        {
+            let _ = ctx.cmd_tx.send(WorkerCommand::LeftDragMove {
+                position: pos,
+                edge: ctx.control.shelf_edge(),
+                at: now,
+            });
         }
 
         if is_mouse_down && ctx.control.is_dismiss_watch_active() {
@@ -866,4 +906,97 @@ unsafe extern "system" fn vectored_exception_handler(info: *mut EXCEPTION_POINTE
     }
 
     EXCEPTION_CONTINUE_SEARCH
+}
+
+fn win_monitor_work_area_at(pos: ScreenPoint) -> Option<MonitorRect> {
+    let pt = POINT { x: pos.x, y: pos.y };
+    // SAFETY: `MonitorFromPoint` + `GetMonitorInfoW` with properly sized `MONITORINFO`.
+    let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    if hmon.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(hmon, &mut info) }.as_bool() {
+        let rc = info.rcWork;
+        Some(MonitorRect {
+            x: rc.left,
+            y: rc.top,
+            width: rc.right - rc.left,
+            height: rc.bottom - rc.top,
+        })
+    } else {
+        None
+    }
+}
+
+fn win_is_file_manager_or_desktop_at(pos: ScreenPoint) -> bool {
+    let pt = POINT { x: pos.x, y: pos.y };
+    let hwnd = unsafe { WindowFromPoint(pt) };
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_invalid() { hwnd } else { root };
+
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(target, &mut class_buf) } as usize;
+    if len > 0 {
+        let class_name = String::from_utf16_lossy(&class_buf[..len]);
+        if matches!(
+            class_name.as_str(),
+            "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW"
+        ) {
+            return true;
+        }
+    }
+
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(target, Some(&mut pid));
+    }
+    if pid == 0 {
+        return false;
+    }
+    let Ok(proc_handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+    else {
+        return false;
+    };
+    let mut path_buf = [0u16; 512];
+    let mut size = path_buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            proc_handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(path_buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(proc_handle);
+    }
+    if !ok || size == 0 {
+        return false;
+    }
+    let full = String::from_utf16_lossy(&path_buf[..size as usize]);
+    let exe = full
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        exe.as_str(),
+        "explorer.exe"
+            | "pulse.exe"
+            | "files.exe"
+            | "onecommander.exe"
+            | "dopus.exe"
+            | "totalcmd64.exe"
+            | "totalcmd.exe"
+            | "doublecmd.exe"
+            | "q-dir.exe"
+    )
 }

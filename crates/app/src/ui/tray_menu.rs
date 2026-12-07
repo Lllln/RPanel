@@ -8,7 +8,7 @@ use gpui_kit::{
     KeyBinding, ObjectFit, ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Window, actions, div, img, px, rgb, svg,
 };
-use input_hook::DismissWatchGuard;
+use input_hook::{DismissWatchGuard, ShelfEdge};
 use tracing::warn;
 
 use crate::autostart;
@@ -39,6 +39,8 @@ fn platform_runtime_label() -> String {
 }
 
 const CLIPBOARD_CODE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="m10 12-2 2 2 2"/><path d="m14 12 2 2-2 2"/></svg>"#;
+
+const SHELF_BOX_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg>"#;
 
 const MOUSE_HOLD_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="7"/><path d="M12 6v4"/></svg>"#;
 
@@ -82,6 +84,8 @@ pub struct TrayMenuState {
     pub auto_start_available: bool,
     pub auto_start_enabled: bool,
     pub hold_ms: u64,
+    pub shelf_enabled: bool,
+    pub shelf_edge: ShelfEdge,
 }
 
 /// Custom Apple-inspired floating system-tray popover menu matching RPanel's light surface style.
@@ -138,6 +142,27 @@ impl TrayMenu {
     fn open_from_clipboard(&mut self, window: &mut Window) {
         let _ = self.command_tx.send(TrayCommand::OpenFromClipboard);
         window.remove_window();
+    }
+
+    fn open_file_shelf(&mut self, window: &mut Window) {
+        let _ = self.command_tx.send(TrayCommand::OpenFileShelf);
+        window.remove_window();
+    }
+
+    fn toggle_shelf_enabled(&mut self, cx: &mut Context<Self>) {
+        self.state.shelf_enabled = !self.state.shelf_enabled;
+        let _ = self.command_tx.send(TrayCommand::ToggleShelf);
+        cx.notify();
+    }
+
+    fn toggle_shelf_edge(&mut self, cx: &mut Context<Self>) {
+        let next = match self.state.shelf_edge {
+            ShelfEdge::Right => ShelfEdge::Left,
+            ShelfEdge::Left => ShelfEdge::Right,
+        };
+        self.state.shelf_edge = next;
+        let _ = self.command_tx.send(TrayCommand::SetShelfEdge(next));
+        cx.notify();
     }
 
     fn toggle_hook_enabled(&mut self, cx: &mut Context<Self>) {
@@ -327,54 +352,107 @@ impl TrayMenu {
                     ),
             );
 
-        let open_editor_section = div().p(px(6.0)).child(
-            div()
-                .id("tray-menu-open-clipboard")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .w_full()
-                .h(px(36.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
-                .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
-                .on_click(cx.listener(|this, _, window, _| {
-                    this.open_from_clipboard(window);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            Icon::empty()
-                                .data(CLIPBOARD_CODE_SVG)
-                                .size(px(15.0))
-                                .text_color(rgb(palette::ACCENT)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(rgb(palette::INK_PRIMARY))
-                                .child("打开 JSON 编辑器"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
-                        .bg(rgb(palette::PILL_BG))
-                        .text_xs()
-                        .text_color(rgb(palette::INK_SECONDARY))
-                        .child("剪贴板"),
-                ),
-        );
+        let open_editor_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .p(px(6.0))
+            .child(
+                div()
+                    .id("tray-menu-open-clipboard")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
+                    .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+                    .on_click(cx.listener(|this, _, window, _| {
+                        this.open_from_clipboard(window);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Icon::empty()
+                                    .data(CLIPBOARD_CODE_SVG)
+                                    .size(px(15.0))
+                                    .text_color(rgb(palette::ACCENT)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(rgb(palette::INK_PRIMARY))
+                                    .child("打开 JSON 编辑器"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(palette::PILL_BG))
+                            .text_xs()
+                            .text_color(rgb(palette::INK_SECONDARY))
+                            .child("剪贴板"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("tray-menu-open-shelf")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
+                    .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+                    .on_click(cx.listener(|this, _, window, _| {
+                        this.open_file_shelf(window);
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Icon::empty()
+                                    .data(SHELF_BOX_SVG)
+                                    .size(px(15.0))
+                                    .text_color(rgb(palette::TS_ACCENT)),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(rgb(palette::INK_PRIMARY))
+                                    .child("打开文件暂存区"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(palette::TS_TINT))
+                            .text_xs()
+                            .text_color(rgb(palette::TS_ACCENT))
+                            .child("ZIP / 拖放"),
+                    ),
+            );
 
         let hook_row = div()
             .id("tray-menu-toggle-hook")
@@ -565,12 +643,80 @@ impl TrayMenu {
             )
         };
 
+        let edge_label = match self.state.shelf_edge {
+            ShelfEdge::Right => "右侧边",
+            ShelfEdge::Left => "左侧边",
+        };
+        let shelf_row = div()
+            .id("tray-menu-toggle-shelf")
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .w_full()
+            .h(px(34.0))
+            .px(px(8.0))
+            .rounded(px(7.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette::SURFACE_BG)))
+            .active(|s| s.bg(rgb(palette::ACTIVE_BG)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_shelf_enabled(cx);
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.0))
+                    .min_w_0()
+                    .child(
+                        Icon::empty()
+                            .data(SHELF_BOX_SVG)
+                            .size(px(15.0))
+                            .text_color(rgb(if self.state.shelf_enabled {
+                                palette::INK_PRIMARY
+                            } else {
+                                palette::INK_TERTIARY
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_medium()
+                            .text_color(rgb(palette::INK_PRIMARY))
+                            .whitespace_nowrap()
+                            .child("贴边文件暂存"),
+                    )
+                    .child(
+                        div()
+                            .id("tray-menu-shelf-edge")
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(5.0))
+                            .bg(rgb(palette::PILL_BG))
+                            .text_xs()
+                            .text_color(rgb(palette::INK_SECONDARY))
+                            .hover(|s| {
+                                s.bg(rgb(palette::ACCENT_TINT))
+                                    .text_color(rgb(palette::ACCENT))
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_shelf_edge(cx);
+                            }))
+                            .child(edge_label),
+                    ),
+            )
+            .child(render_toggle_switch(self.state.shelf_enabled));
+
         let toggles_section = div()
             .flex()
             .flex_col()
             .gap(px(2.0))
             .p(px(6.0))
             .child(hook_row)
+            .child(shelf_row)
             .child(hotkey_row)
             .child(autostart_row);
 

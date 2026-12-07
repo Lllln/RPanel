@@ -1588,6 +1588,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "file-shelf"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "walkdir",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5429,6 +5445,7 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "embed-resource",
+ "file-shelf",
  "gpui-kit",
  "input-hook",
  "json-engine",

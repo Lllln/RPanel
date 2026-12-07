@@ -1,5 +1,5 @@
 use gpui_kit::{App, Bounds, DisplayId, Pixels, Point, Size, px, size};
-use input_hook::ScreenPoint;
+use input_hook::{ScreenPoint, ShelfEdge};
 
 pub const PANEL_WIDTH: i32 = 680;
 pub const PANEL_HEIGHT: i32 = 480;
@@ -8,8 +8,15 @@ pub const QUICK_MENU_HEIGHT: i32 = 48;
 pub const QUICK_MENU_INSIGHT_WIDTH: i32 = 348;
 pub const QUICK_MENU_INSIGHT_HEIGHT: i32 = 112;
 pub const TRAY_MENU_WIDTH: i32 = 284;
-pub const TRAY_MENU_HEIGHT: i32 = 358;
+pub const TRAY_MENU_HEIGHT: i32 = 444;
+pub const SHELF_WIDTH: i32 = 316;
+pub const SHELF_HEIGHT: i32 = 424;
+pub const SHELF_HINT_WIDTH: i32 = 188;
+pub const SHELF_HINT_HEIGHT: i32 = 92;
 pub const EDGE_MARGIN: i32 = 16;
+pub const SHELF_EDGE_INSET: i32 = 12;
+pub const SHELF_HINT_EDGE_INSET: i32 = 18;
+pub const SHELF_HINT_BOTTOM_INSET: i32 = 72;
 pub const TRAY_EDGE_MARGIN: i32 = 8;
 pub const TRAY_ANCHOR_GAP: i32 = 6;
 
@@ -126,6 +133,101 @@ pub fn resolve_tray_menu_placement(
             TRAY_EDGE_MARGIN,
             TRAY_ANCHOR_GAP,
         );
+        let bounds = Bounds::new(Point::new(px(x as f32), px(y as f32)), win_size);
+        return (Some(display.id()), bounds);
+    }
+
+    (None, Bounds::centered(None, win_size, cx))
+}
+
+/// Resolve the display and docked edge bounds for the floating file shelf drawer.
+/// Anchors to the lower-middle zone of the configured edge (right or left) while staying cleanly
+/// clear of menu bars, docks, and taskbars.
+pub fn resolve_shelf_placement(
+    cursor: Option<ScreenPoint>,
+    edge: ShelfEdge,
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let win_size: Size<Pixels> = size(px(SHELF_WIDTH as f32), px(SHELF_HEIGHT as f32));
+    let logical_cursor = cursor.map(input_hook::to_logical_point);
+
+    let target_display = logical_cursor
+        .and_then(|pt| {
+            cx.displays().into_iter().find(|display| {
+                let b = display.bounds();
+                let left = f32::from(b.origin.x).round() as i32;
+                let top = f32::from(b.origin.y).round() as i32;
+                let w = f32::from(b.size.width).round() as i32;
+                let h = f32::from(b.size.height).round() as i32;
+                pt.x >= left && pt.x < left + w && pt.y >= top && pt.y < top + h
+            })
+        })
+        .or_else(|| cx.primary_display());
+
+    if let Some(display) = target_display {
+        let b = display.bounds();
+        let left = f32::from(b.origin.x).round() as i32;
+        let top = f32::from(b.origin.y).round() as i32;
+        let width = f32::from(b.size.width).round() as i32;
+        let height = f32::from(b.size.height).round() as i32;
+
+        let x = match edge {
+            ShelfEdge::Right => (left + width - SHELF_WIDTH - SHELF_EDGE_INSET).max(left),
+            ShelfEdge::Left => left + SHELF_EDGE_INSET,
+        };
+
+        let min_y = top + 48;
+        let max_y = (top + height - SHELF_HEIGHT - 64).max(min_y);
+        let desired_y = match logical_cursor {
+            Some(pt) => pt.y - SHELF_HEIGHT / 2,
+            None => top + (height * 58 / 100) - SHELF_HEIGHT / 2,
+        };
+        let y = desired_y.clamp(min_y, max_y);
+
+        let bounds = Bounds::new(Point::new(px(x as f32), px(y as f32)), win_size);
+        return (Some(display.id()), bounds);
+    }
+
+    (None, Bounds::centered(None, win_size, cx))
+}
+
+/// Resolve the display and lower-corner bounds for the translucent file drag drop-hint zone.
+/// Sits in the lower-right (or lower-left) corner while staying clear of docks and taskbars.
+pub fn resolve_shelf_hint_placement(
+    cursor: Option<ScreenPoint>,
+    edge: ShelfEdge,
+    cx: &App,
+) -> (Option<DisplayId>, Bounds<Pixels>) {
+    let win_size: Size<Pixels> = size(px(SHELF_HINT_WIDTH as f32), px(SHELF_HINT_HEIGHT as f32));
+    let logical_cursor = cursor.map(input_hook::to_logical_point);
+
+    let target_display = logical_cursor
+        .and_then(|pt| {
+            cx.displays().into_iter().find(|display| {
+                let b = display.bounds();
+                let left = f32::from(b.origin.x).round() as i32;
+                let top = f32::from(b.origin.y).round() as i32;
+                let w = f32::from(b.size.width).round() as i32;
+                let h = f32::from(b.size.height).round() as i32;
+                pt.x >= left && pt.x < left + w && pt.y >= top && pt.y < top + h
+            })
+        })
+        .or_else(|| cx.primary_display());
+
+    if let Some(display) = target_display {
+        let b = display.bounds();
+        let left = f32::from(b.origin.x).round() as i32;
+        let top = f32::from(b.origin.y).round() as i32;
+        let width = f32::from(b.size.width).round() as i32;
+        let height = f32::from(b.size.height).round() as i32;
+
+        let x = match edge {
+            ShelfEdge::Right => (left + width - SHELF_HINT_WIDTH - SHELF_HINT_EDGE_INSET).max(left),
+            ShelfEdge::Left => left + SHELF_HINT_EDGE_INSET,
+        };
+        let min_y = top + 48;
+        let y = (top + height - SHELF_HINT_HEIGHT - SHELF_HINT_BOTTOM_INSET).max(min_y);
+
         let bounds = Bounds::new(Point::new(px(x as f32), px(y as f32)), win_size);
         return (Some(display.id()), bounds);
     }

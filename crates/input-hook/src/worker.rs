@@ -6,6 +6,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 use tracing::{debug, warn};
 
 use crate::clipboard::AutoCopyBaseline;
+use crate::edge_drag::{EdgeDragAction, EdgeDragConfig, EdgeDragDetector, MonitorRect, ShelfEdge};
 use crate::state_machine::{LongPressStateMachine, StateAction};
 use crate::{CaptureResult, CaptureSource, HookEvent, ScreenPoint};
 
@@ -32,7 +33,16 @@ pub enum WorkerCommand {
         position: ScreenPoint,
     },
     LeftMouseDown {
+        position: ScreenPoint,
         at: Instant,
+    },
+    LeftDragMove {
+        position: ScreenPoint,
+        edge: ShelfEdge,
+        at: Instant,
+    },
+    LeftMouseUp {
+        position: ScreenPoint,
     },
     GlobalMouseDown {
         position: ScreenPoint,
@@ -60,6 +70,27 @@ pub trait PlatformActions: Send + 'static {
     ) -> CaptureResult {
         self.capture_selection()
     }
+
+    /// Return the usable work-area bounds of the display containing `pos` in global hook coordinates.
+    fn monitor_work_area_at(&self, _pos: ScreenPoint) -> Option<MonitorRect> {
+        None
+    }
+
+    /// Snapshot platform drag state at `LeftMouseDown` (on macOS: `NSPasteboardNameDrag.changeCount`;
+    /// on Windows: `Some(1)` if pointer started over Explorer/Desktop/file manager, else `None`).
+    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<i64> {
+        None
+    }
+
+    /// Returns `true` if a live external file drag is confirmed for the current left-drag session.
+    fn is_live_file_drag(&self, _baseline: Option<i64>) -> bool {
+        false
+    }
+
+    /// Best-effort check whether an OS file drag is currently active for the edge-dwell fallback.
+    fn is_file_drag_active(&self, _baseline: Option<i64>) -> bool {
+        true
+    }
 }
 
 /// Spawn the dedicated worker thread handling hold timers, event replay, and selection capture.
@@ -85,20 +116,50 @@ fn worker_loop<A: PlatformActions>(
     actions: A,
 ) {
     let mut armed: Option<(u64, Instant)> = None;
+    let mut edge_dwell: Option<(u64, Instant)> = None;
+    let mut edge_detector = EdgeDragDetector::new(EdgeDragConfig::default());
+    let mut cached_monitor: Option<MonitorRect> = None;
     let mut last_left_down: Option<AutoCopyBaseline> = None;
+    let mut drag_down_pos: Option<ScreenPoint> = None;
+    let mut drag_baseline: Option<i64> = None;
+    let mut drag_hint_shown = false;
+    let mut last_drag_probe: Option<Instant> = None;
 
     loop {
-        let msg = match armed {
-            Some((generation, deadline)) => match cmd_rx.recv_deadline(deadline) {
+        let next_deadline = match (armed, edge_dwell) {
+            (Some((_, a)), Some((_, b))) => Some(a.min(b)),
+            (Some((_, a)), None) => Some(a),
+            (None, Some((_, b))) => Some(b),
+            (None, None) => None,
+        };
+
+        let msg = match next_deadline {
+            Some(deadline) => match cmd_rx.recv_deadline(deadline) {
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
-                    armed = None;
-                    let triggered = {
-                        let mut sm = state.lock().unwrap_or_else(|e| e.into_inner());
-                        sm.on_timer_fired(generation, Instant::now())
-                    };
-                    if let Some(StateAction::TriggerLongPress { position }) = triggered {
-                        emit_long_press(position, last_left_down, &event_tx, &actions);
+                    let now = Instant::now();
+                    if let Some((generation, hold_deadline)) = armed
+                        && now >= hold_deadline
+                    {
+                        armed = None;
+                        let triggered = {
+                            let mut sm = state.lock().unwrap_or_else(|e| e.into_inner());
+                            sm.on_timer_fired(generation, now)
+                        };
+                        if let Some(StateAction::TriggerLongPress { position }) = triggered {
+                            emit_long_press(position, last_left_down, &event_tx, &actions);
+                        }
+                    }
+                    if let Some((generation, dwell_deadline)) = edge_dwell
+                        && now >= dwell_deadline
+                    {
+                        edge_dwell = None;
+                        if let EdgeDragAction::TriggerShelf { position, edge } =
+                            edge_detector.on_dwell_timer(generation, now)
+                            && actions.is_file_drag_active(drag_baseline)
+                        {
+                            let _ = event_tx.send(HookEvent::ShelfEdgeTriggered { position, edge });
+                        }
                     }
                     continue;
                 }
@@ -139,9 +200,82 @@ fn worker_loop<A: PlatformActions>(
                 armed = None;
                 emit_long_press(position, last_left_down, &event_tx, &actions);
             }
-            WorkerCommand::LeftMouseDown { at } => {
+            WorkerCommand::LeftMouseDown { position, at } => {
+                edge_dwell = None;
+                cached_monitor = actions.monitor_work_area_at(position);
+                drag_down_pos = Some(position);
+                drag_baseline = actions.drag_start_baseline(position);
+                drag_hint_shown = false;
+                last_drag_probe = None;
+                edge_detector.on_left_down(position);
                 if let Some(seq) = actions.clipboard_sequence_number() {
                     last_left_down = Some(AutoCopyBaseline { seq, at });
+                }
+            }
+            WorkerCommand::LeftDragMove { position, edge, at } => {
+                if !drag_hint_shown
+                    && let Some(down_at) = drag_down_pos
+                    && down_at.distance_squared(position) >= 16 * 16
+                    && last_drag_probe
+                        .is_none_or(|prev| at.saturating_duration_since(prev) >= std::time::Duration::from_millis(35))
+                {
+                    last_drag_probe = Some(at);
+                    if actions.is_live_file_drag(drag_baseline) {
+                        drag_hint_shown = true;
+                        let _ = event_tx.send(HookEvent::ShelfDragHintShow { position, edge });
+                    }
+                }
+
+                let monitor = match cached_monitor {
+                    Some(rect)
+                        if position.x >= rect.x
+                            && position.x < rect.right()
+                            && position.y >= rect.y
+                            && position.y < rect.bottom() =>
+                    {
+                        Some(rect)
+                    }
+                    _ => {
+                        let queried = actions.monitor_work_area_at(position);
+                        cached_monitor = queried;
+                        queried
+                    }
+                };
+                if let Some(work_area) = monitor {
+                    match edge_detector.on_left_move(position, work_area, edge, at) {
+                        EdgeDragAction::ArmDwell {
+                            generation,
+                            deadline,
+                        } => {
+                            edge_dwell = Some((generation, deadline));
+                        }
+                        EdgeDragAction::CancelDwell => {
+                            edge_dwell = None;
+                        }
+                        EdgeDragAction::TriggerShelf { position, edge } => {
+                            edge_dwell = None;
+                            if actions.is_file_drag_active(drag_baseline) {
+                                let _ = event_tx
+                                    .send(HookEvent::ShelfEdgeTriggered { position, edge });
+                            }
+                        }
+                        EdgeDragAction::None | EdgeDragAction::DragEndedAfterTrigger { .. } => {}
+                    }
+                }
+            }
+            WorkerCommand::LeftMouseUp { position } => {
+                edge_dwell = None;
+                cached_monitor = None;
+                drag_down_pos = None;
+                drag_baseline = None;
+                last_drag_probe = None;
+                let was_hint = std::mem::replace(&mut drag_hint_shown, false);
+                let edge_ended = matches!(
+                    edge_detector.on_left_up(position),
+                    EdgeDragAction::DragEndedAfterTrigger { .. }
+                );
+                if was_hint || edge_ended {
+                    let _ = event_tx.send(HookEvent::ShelfDragEnded { position });
                 }
             }
             WorkerCommand::GlobalMouseDown { position, at } => {

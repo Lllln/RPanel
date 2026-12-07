@@ -1,6 +1,7 @@
 use std::thread;
 
 use crossbeam_channel::Sender;
+use input_hook::ShelfEdge;
 #[cfg(not(target_os = "macos"))]
 use input_hook::ScreenPoint;
 use tracing::warn;
@@ -17,8 +18,11 @@ pub const THRESHOLD_PRESETS_MS: [u64; 4] = [250, 300, 450, 600];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
     OpenFromClipboard,
+    OpenFileShelf,
     ToggleEnabled,
     ToggleHotkey,
+    ToggleShelf,
+    SetShelfEdge(ShelfEdge),
     SyncAutoStart(bool),
     SetHoldMs(u64),
     MenuClosed,

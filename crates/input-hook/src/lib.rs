@@ -1,13 +1,16 @@
 //! Cross-platform global right-button long-press interceptor and selection capture.
 
 pub mod clipboard;
+pub mod edge_drag;
 pub mod platform;
 pub mod state_machine;
 pub mod worker;
 
+pub use edge_drag::{EdgeDragConfig, MonitorRect, ShelfEdge};
+
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -61,6 +64,9 @@ pub struct HookControl {
     enabled: AtomicBool,
     hold_ms: AtomicU64,
     dismiss_watch_count: AtomicUsize,
+    shelf_enabled: AtomicBool,
+    shelf_edge: AtomicU8,
+    left_dragging: AtomicBool,
 }
 
 /// RAII guard that keeps global mouse-down dismissal observation active while a popup/panel is open.
@@ -83,7 +89,34 @@ impl HookControl {
             enabled: AtomicBool::new(true),
             hold_ms: AtomicU64::new(config.hold_duration.as_millis() as u64),
             dismiss_watch_count: AtomicUsize::new(0),
+            shelf_enabled: AtomicBool::new(true),
+            shelf_edge: AtomicU8::new(ShelfEdge::Right.to_u8()),
+            left_dragging: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_shelf_enabled(&self) -> bool {
+        self.shelf_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_shelf_enabled(&self, enabled: bool) {
+        self.shelf_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn shelf_edge(&self) -> ShelfEdge {
+        ShelfEdge::from_u8(self.shelf_edge.load(Ordering::Relaxed))
+    }
+
+    pub fn set_shelf_edge(&self, edge: ShelfEdge) {
+        self.shelf_edge.store(edge.to_u8(), Ordering::Relaxed);
+    }
+
+    pub fn is_left_dragging(&self) -> bool {
+        self.left_dragging.load(Ordering::Relaxed)
+    }
+
+    pub fn set_left_dragging(&self, dragging: bool) {
+        self.left_dragging.store(dragging, Ordering::Relaxed);
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -146,6 +179,20 @@ pub enum HookEvent {
     GlobalMouseDown {
         position: ScreenPoint,
         at: Instant,
+    },
+    /// Emitted when a left-button file drag dwells at the configured screen edge strip.
+    ShelfEdgeTriggered {
+        position: ScreenPoint,
+        edge: ShelfEdge,
+    },
+    /// Emitted as soon as an active file drag begins so the UI can show a translucent drop hint.
+    ShelfDragHintShow {
+        position: ScreenPoint,
+        edge: ShelfEdge,
+    },
+    /// Emitted when the left mouse button is released after a shelf drag hint or edge trigger.
+    ShelfDragEnded {
+        position: ScreenPoint,
     },
     PermissionRequired,
 }
