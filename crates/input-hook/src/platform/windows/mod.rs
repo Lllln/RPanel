@@ -960,9 +960,9 @@ fn win_is_file_manager_or_desktop_at(pos: ScreenPoint) -> bool {
     if pid == 0 {
         return false;
     }
-    let Ok(proc_handle) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
-    else {
-        return false;
+    let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(handle) => handle,
+        Err(_) => return false,
     };
     let mut path_buf = [0u16; 512];
     let mut size = path_buf.len() as u32;
