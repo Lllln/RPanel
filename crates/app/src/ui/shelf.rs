@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use std::thread;
@@ -186,16 +186,27 @@ enum ShelfMode {
     Packed(PackResult),
 }
 
+/// In-memory shelf session state preserved while RPanel stays running (cleared on app restart).
+#[derive(Debug, Clone, Default)]
+pub struct ShelfSessionState {
+    pub items: Vec<ShelfItem>,
+    pub last_packed: Option<PackResult>,
+}
+
+pub type SharedShelfStore = Arc<Mutex<ShelfSessionState>>;
+
 /// Floating file staging shelf drawer: drop files across folders, inspect contextual smart
 /// actions, pack into a UTF-8 `.zip` on a background thread, and drag or copy the result out.
 pub struct FileShelf {
     focus_handle: FocusHandle,
     items: Vec<ShelfItem>,
+    last_packed: Option<PackResult>,
     mode: ShelfMode,
     feedback: Option<PanelFeedback>,
     rounded: bool,
     opened_by_edge_drag: bool,
     editor_tx: Sender<ShelfEditorRequest>,
+    session_store: SharedShelfStore,
     win_drag_dispatched: bool,
 }
 
@@ -205,19 +216,67 @@ impl FileShelf {
         rounded: bool,
         opened_by_edge_drag: bool,
         editor_tx: Sender<ShelfEditorRequest>,
+        session_store: SharedShelfStore,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut items = Vec::new();
-        file_shelf::model::merge_paths(&mut items, initial_paths);
-        Self {
+        let (mut items, mut last_packed) = {
+            let guard = session_store.lock().unwrap_or_else(|e| e.into_inner());
+            (guard.items.clone(), guard.last_packed.clone())
+        };
+        for item in &mut items {
+            item.refresh();
+        }
+        if last_packed
+            .as_ref()
+            .is_some_and(|packed| !packed.archive_path.exists())
+        {
+            last_packed = None;
+        }
+        let filtered_initial: Vec<PathBuf> = initial_paths
+            .into_iter()
+            .filter(|path| {
+                last_packed
+                    .as_ref()
+                    .is_none_or(|packed| &packed.archive_path != path)
+            })
+            .collect();
+        file_shelf::model::merge_paths(&mut items, filtered_initial);
+
+        let shelf = Self {
             focus_handle: cx.focus_handle(),
             items,
+            last_packed,
             mode: ShelfMode::Collecting,
             feedback: None,
             rounded,
             opened_by_edge_drag,
             editor_tx,
+            session_store,
             win_drag_dispatched: false,
+        };
+        shelf.sync_session_store();
+        shelf
+    }
+
+    fn sync_session_store(&self) {
+        if let Ok(mut guard) = self.session_store.lock() {
+            guard.items = if matches!(self.mode, ShelfMode::Packed(_)) {
+                Vec::new()
+            } else {
+                self.items.clone()
+            };
+            guard.last_packed = self.last_packed.clone();
+        }
+    }
+
+    fn refresh_last_packed_if_missing(&mut self) {
+        if self
+            .last_packed
+            .as_ref()
+            .is_some_and(|packed| !packed.archive_path.exists())
+        {
+            self.last_packed = None;
+            self.sync_session_store();
         }
     }
 
@@ -235,16 +294,31 @@ impl FileShelf {
             return;
         }
         if matches!(self.mode, ShelfMode::Packed(_)) {
+            self.items.clear();
             self.mode = ShelfMode::Collecting;
         }
-        let added = file_shelf::model::merge_paths(&mut self.items, incoming.iter().cloned());
+        let packed_path = self.last_packed.as_ref().map(|p| p.archive_path.clone());
+        let filtered: Vec<PathBuf> = incoming
+            .iter()
+            .filter(|path| packed_path.as_ref() != Some(*path))
+            .cloned()
+            .collect();
+        let skipped_packed = filtered.len() < incoming.len();
+
+        let added = file_shelf::model::merge_paths(&mut self.items, filtered.iter().cloned());
         self.opened_by_edge_drag = false;
+        self.sync_session_store();
         if added > 0 {
             self.set_feedback(
                 PanelFeedback::info(format!("已暂存 +{added} 项，共 {} 项", self.items.len())),
                 cx,
             );
-        } else if !incoming.is_empty() {
+        } else if skipped_packed && filtered.is_empty() {
+            self.set_feedback(
+                PanelFeedback::info("该文件是上次打包成品，可直接从下方分区拖出或复制"),
+                cx,
+            );
+        } else if !filtered.is_empty() {
             self.set_feedback(PanelFeedback::info("这些文件已在暂存区中"), cx);
         }
         cx.notify();
@@ -254,7 +328,16 @@ impl FileShelf {
         if index < self.items.len() {
             self.items.remove(index);
             self.feedback = None;
+            self.sync_session_store();
             cx.notify();
+        }
+    }
+
+    fn remove_last_packed(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.last_packed.take() {
+            let _ = std::fs::remove_file(&prev.archive_path);
+            self.sync_session_store();
+            self.set_feedback(PanelFeedback::info("已移除上次打包的临时压缩包"), cx);
         }
     }
 
@@ -262,9 +345,15 @@ impl FileShelf {
         if let ShelfMode::Packing { cancel, .. } = &self.mode {
             cancel.store(true, Ordering::Relaxed);
         }
+        if matches!(self.mode, ShelfMode::Packed(_))
+            && let Some(prev) = self.last_packed.take()
+        {
+            let _ = std::fs::remove_file(&prev.archive_path);
+        }
         self.items.clear();
         self.mode = ShelfMode::Collecting;
         self.feedback = None;
+        self.sync_session_store();
         cx.notify();
     }
 
@@ -273,6 +362,7 @@ impl FileShelf {
         for item in &mut self.items {
             item.refresh();
         }
+        self.sync_session_store();
         self.set_feedback(PanelFeedback::info("已返回文件列表，可继续增删后重打包"), cx);
         cx.notify();
     }
@@ -304,6 +394,7 @@ impl FileShelf {
 
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let worker_store = Arc::clone(&self.session_store);
         let (tx, rx) = unbounded::<PackWorkerMessage>();
 
         self.mode = ShelfMode::Packing {
@@ -325,6 +416,12 @@ impl FileShelf {
                         let _ = tx.send(PackWorkerMessage::Progress(progress));
                     },
                 );
+                if let Ok(pack_result) = &res
+                    && let Ok(mut guard) = worker_store.lock()
+                {
+                    guard.items.clear();
+                    guard.last_packed = Some(pack_result.clone());
+                }
                 let _ = tx.send(PackWorkerMessage::Done(res));
             })
             .ok();
@@ -356,7 +453,9 @@ impl FileShelf {
                         if let Some(res) = finished {
                             match res {
                                 Ok(pack_result) => {
+                                    shelf.last_packed = Some(pack_result.clone());
                                     shelf.mode = ShelfMode::Packed(pack_result);
+                                    shelf.sync_session_store();
                                     shelf.set_feedback(
                                         PanelFeedback::info("打包完成，可直接把 ZIP 卡片拖出发送"),
                                         cx,
@@ -746,8 +845,16 @@ impl Render for FileShelf {
 
 impl FileShelf {
     fn render_collecting_body(&mut self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        self.refresh_last_packed_if_missing();
+        let last_packed = self.last_packed.clone();
+
         if self.items.is_empty() {
-            return div()
+            let empty_subtitle = if last_packed.is_some() {
+                "新拖入的文件会单独暂存，不会混入上次打包成品"
+            } else {
+                "支持跨目录收集、一键打包 .zip、校验 SHA256，或直接打开 JSON/文本"
+            };
+            let drop_zone = div()
                 .flex_1()
                 .flex()
                 .flex_col()
@@ -787,8 +894,16 @@ impl FileShelf {
                         .text_xs()
                         .text_color(rgb(palette::INK_SECONDARY))
                         .text_center()
-                        .child("支持跨目录收集、一键打包 .zip、校验 SHA256，或直接打开 JSON/文本"),
+                        .child(empty_subtitle),
                 );
+
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .child(drop_zone)
+                .children(last_packed.map(|packed| self.render_last_packed_section(packed, cx)));
         }
 
         let suggestion = analyze_context(&self.items);
@@ -804,6 +919,24 @@ impl FileShelf {
             .px(px(10.0))
             .py(px(8.0))
             .overflow_y_scroll();
+
+        if last_packed.is_some() {
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.0))
+                    .pb(px(1.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(palette::INK_TERTIARY))
+                            .child("待打包文件"),
+                    ),
+            );
+        }
 
         for (idx, item) in self.items.iter().enumerate() {
             let (badge_bg, badge_fg) = item_badge_colors(item.kind);
@@ -1124,7 +1257,233 @@ impl FileShelf {
 
         action_panel = action_panel.child(utility_row);
 
-        div().flex_1().flex().flex_col().min_h_0().child(list).child(action_panel)
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .child(list)
+            .children(last_packed.map(|packed| self.render_last_packed_section(packed, cx)))
+            .child(action_panel)
+    }
+
+    fn render_last_packed_section(
+        &mut self,
+        res: PackResult,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let zip_name = res
+            .archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Archive.zip")
+            .to_string();
+        let meta_text = format!(
+            "{} · {} 项",
+            format_byte_size(res.compressed_bytes),
+            res.entry_count
+        );
+        let zip_drag = ShelfDragPayload {
+            entries: vec![(res.archive_path.clone(), false)],
+            label: zip_name.clone(),
+        };
+        let zip_for_copy = vec![res.archive_path.clone()];
+        let zip_for_reveal = res.archive_path.clone();
+        let zip_for_hash = res.archive_path.clone();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .px(px(10.0))
+            .py(px(8.0))
+            .border_t_1()
+            .border_color(rgb(palette::BORDER_SUBTLE))
+            .bg(rgb(palette::SURFACE_BG))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(2.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(palette::INK_TERTIARY))
+                            .child("上一次打包"),
+                    )
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(rgb(palette::TS_TINT))
+                            .text_xs()
+                            .text_color(rgb(palette::TS_ACCENT))
+                            .child("不参与下次打包"),
+                    ),
+            )
+            .child(
+                div()
+                    .id("shelf-last-packed-card")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(7.0))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(rgb(palette::CARD_BG))
+                    .border_1()
+                    .border_color(rgb(palette::TS_BORDER))
+                    .cursor_grab()
+                    .hover(|s| s.border_color(rgb(palette::ACCENT)))
+                    .on_drag(zip_drag, |drag, _, _, cx| {
+                        cx.new(|_| ShelfDragGhost {
+                            label: drag.label.clone(),
+                            count: 1,
+                        })
+                    })
+                    .external_drag_payload::<ShelfDragPayload>(|drag, _, _| {
+                        drag.to_external_payload()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex_shrink_0()
+                                    .bg(rgb(palette::TS_TINT))
+                                    .child(
+                                        Icon::empty()
+                                            .data(ARCHIVE_SVG)
+                                            .size(px(14.0))
+                                            .text_color(rgb(palette::TS_ACCENT)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(rgb(palette::INK_PRIMARY))
+                                            .truncate()
+                                            .child(zip_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(palette::INK_TERTIARY))
+                                            .truncate()
+                                            .child(meta_text),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("shelf-last-packed-copy")
+                                    .flex()
+                                    .items_center()
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(palette::INK_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette::HOVER_BG))
+                                            .text_color(rgb(palette::INK_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.copy_files_to_clipboard(zip_for_copy.clone(), cx);
+                                    }))
+                                    .child("复制"),
+                            )
+                            .child(
+                                div()
+                                    .id("shelf-last-packed-reveal")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(rgb(palette::INK_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette::HOVER_BG))
+                                            .text_color(rgb(palette::INK_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reveal_path(zip_for_reveal.clone(), cx);
+                                    }))
+                                    .child(
+                                        Icon::empty()
+                                            .data(EXTERNAL_REVEAL_SVG)
+                                            .size(px(11.0)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("shelf-last-packed-sha")
+                                    .flex()
+                                    .items_center()
+                                    .h(px(22.0))
+                                    .px(px(5.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(palette::INK_SECONDARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette::HOVER_BG))
+                                            .text_color(rgb(palette::INK_PRIMARY))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_sha256_copy(zip_for_hash.clone(), cx);
+                                    }))
+                                    .child("SHA"),
+                            )
+                            .child(
+                                div()
+                                    .id("shelf-last-packed-remove")
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(22.0))
+                                    .rounded(px(5.0))
+                                    .cursor_pointer()
+                                    .text_color(rgb(palette::INK_TERTIARY))
+                                    .hover(|s| {
+                                        s.bg(rgb(palette::ERR_TINT))
+                                            .text_color(rgb(palette::ERR_TEXT))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.remove_last_packed(cx);
+                                    }))
+                                    .child(Icon::empty().data(CLOSE_SVG).size(px(11.0))),
+                            ),
+                    ),
+            )
     }
 
     fn render_packing_body(

@@ -44,6 +44,11 @@ impl ShelfTempStore {
 
     /// Remove archives older than `max_age` (ignores individual deletion failures).
     pub fn cleanup_stale(&self, max_age: Duration) -> usize {
+        self.cleanup_stale_except(max_age, None)
+    }
+
+    /// Remove archives older than `max_age`, optionally preserving `keep_path`.
+    pub fn cleanup_stale_except(&self, max_age: Duration, keep_path: Option<&Path>) -> usize {
         let Ok(entries) = fs::read_dir(&self.root) else {
             return 0;
         };
@@ -51,6 +56,9 @@ impl ShelfTempStore {
         let mut removed = 0;
         for entry in entries.flatten() {
             let path = entry.path();
+            if keep_path.is_some_and(|keep| keep == path) {
+                continue;
+            }
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
@@ -115,6 +123,25 @@ mod tests {
 
         let second = store.allocate_archive_path("my:pack/test.zip").unwrap();
         assert_eq!(second.file_name().unwrap(), "my_pack_test (2).zip");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_except_preserves_active_archive() {
+        let dir = std::env::temp_dir().join(format!("rpanel-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = ShelfTempStore::new(dir.clone());
+
+        let keep = store.allocate_archive_path("keep.zip").unwrap();
+        let drop_me = store.allocate_archive_path("drop.zip").unwrap();
+        fs::write(&keep, b"pk").unwrap();
+        fs::write(&drop_me, b"pk").unwrap();
+
+        let removed = store.cleanup_stale_except(Duration::ZERO, Some(&keep));
+        assert_eq!(removed, 1);
+        assert!(keep.exists());
+        assert!(!drop_me.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

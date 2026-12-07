@@ -43,7 +43,10 @@ use crate::ui::panel::{
 use crate::ui::quick_menu::{
     OpenEditorRequest, QuickActionMenu, register_quick_menu_keybindings,
 };
-use crate::ui::shelf::{FileShelf, ShelfDropHint, ShelfEditorRequest, register_shelf_keybindings};
+use crate::ui::shelf::{
+    FileShelf, SharedShelfStore, ShelfDropHint, ShelfEditorRequest, ShelfSessionState,
+    register_shelf_keybindings,
+};
 use crate::ui::tray_menu::{TrayMenu, TrayMenuState, register_tray_menu_keybindings};
 
 #[derive(Clone)]
@@ -64,6 +67,7 @@ struct AppRuntime {
     suppress_next_tray_up: bool,
     active_panels: Vec<TrackedWindow>,
     draft_store: SharedDraftStore,
+    shelf_store: SharedShelfStore,
     tray_cmd_tx: Sender<TrayCommand>,
     open_editor_tx: Sender<OpenEditorRequest>,
     new_panel_tx: Sender<()>,
@@ -270,6 +274,7 @@ fn main() {
                 suppress_next_tray_up: false,
                 active_panels: Vec::new(),
                 draft_store: Arc::new(Mutex::new(None)),
+                shelf_store: Arc::new(Mutex::new(ShelfSessionState::default())),
                 tray_cmd_tx: tray_tx,
                 open_editor_tx,
                 new_panel_tx,
@@ -307,6 +312,33 @@ fn main() {
                 });
                 open_floating_panel(PanelInitContent::Raw(Some(sample)), None, false, true, cx);
             }
+
+            // Periodically prune stale (>24h) temporary shelf archives while keeping any active packed ZIP.
+            cx.spawn(async move |cx| {
+                let interval = Duration::from_secs(60 * 60);
+                let max_age = Duration::from_secs(24 * 60 * 60);
+                loop {
+                    cx.background_executor().timer(interval).await;
+                    let keep_path = cx.update(|cx| {
+                        cx.global::<AppRuntime>()
+                            .shelf_store
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.last_packed.as_ref().map(|p| p.archive_path.clone()))
+                    });
+                    let removed = cx
+                        .background_executor()
+                        .spawn(async move {
+                            file_shelf::ShelfTempStore::default()
+                                .cleanup_stale_except(max_age, keep_path.as_deref())
+                        })
+                        .await;
+                    if removed > 0 {
+                        info!(removed, "periodically cleaned up stale temporary shelf archives");
+                    }
+                }
+            })
+            .detach();
 
             // Poll tray, quick-menu, hotkey, and input-hook channels on a lightweight 16ms cadence.
             cx.spawn(async move |cx| {
@@ -1224,6 +1256,7 @@ fn open_file_shelf(
     }
 
     let editor_tx = cx.global::<AppRuntime>().shelf_editor_tx.clone();
+    let shelf_store = Arc::clone(&cx.global::<AppRuntime>().shelf_store);
     let (display_id, bounds) = resolve_shelf_placement(cursor, edge, cx);
 
     let options = WindowOptions {
@@ -1246,7 +1279,14 @@ fn open_file_shelf(
         cx,
         |rounded, _window, cx| {
             cx.new(|cx| {
-                FileShelf::new(initial_paths, rounded, opened_by_edge_drag, editor_tx, cx)
+                FileShelf::new(
+                    initial_paths,
+                    rounded,
+                    opened_by_edge_drag,
+                    editor_tx,
+                    shelf_store,
+                    cx,
+                )
             })
         },
     ) {
