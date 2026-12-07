@@ -2,7 +2,7 @@ use gpui_kit::{App, Bounds, DisplayId, Pixels, Point, Size, px, size};
 use input_hook::{ScreenPoint, ShelfEdge};
 
 pub const PANEL_WIDTH: i32 = 680;
-pub const PANEL_HEIGHT: i32 = 480;
+pub const PANEL_HEIGHT: i32 = 660;
 pub const QUICK_MENU_WIDTH: i32 = 152;
 pub const QUICK_MENU_HEIGHT: i32 = 48;
 pub const QUICK_MENU_INSIGHT_WIDTH: i32 = 348;
@@ -31,6 +31,70 @@ pub struct ScreenRect {
 
 const CASCADE_STEP_PX: i32 = 28;
 const CASCADE_WRAP: usize = 6;
+pub const SIDE_BY_SIDE_GAP: i32 = 16;
+const MIN_SIDE_BY_SIDE_PANEL_WIDTH: i32 = 540;
+
+/// Resolve left and right centered bounds for two side-by-side comparison panels on `preferred_display_id`
+/// (falling back to the primary display). Returns `None` if the target display is too narrow.
+pub fn resolve_side_by_side_pair_placement(
+    preferred_display_id: Option<DisplayId>,
+    cx: &App,
+) -> Option<(Option<DisplayId>, Bounds<Pixels>, Bounds<Pixels>)> {
+    let target_display = preferred_display_id
+        .and_then(|id| cx.displays().into_iter().find(|d| d.id() == id))
+        .or_else(|| cx.primary_display())?;
+
+    let b = target_display.bounds();
+    let work_area = ScreenRect {
+        x: f32::from(b.origin.x).round() as i32,
+        y: f32::from(b.origin.y).round() as i32,
+        width: f32::from(b.size.width).round() as i32,
+        height: f32::from(b.size.height).round() as i32,
+    };
+    let (left_rect, right_rect) = place_side_by_side_pair(work_area)?;
+    let to_bounds = |r: ScreenRect| {
+        Bounds::new(
+            Point::new(px(r.x as f32), px(r.y as f32)),
+            size(px(r.width as f32), px(r.height as f32)),
+        )
+    };
+    Some((
+        Some(target_display.id()),
+        to_bounds(left_rect),
+        to_bounds(right_rect),
+    ))
+}
+
+/// Compute left and right logical screen rectangles for two side-by-side comparison panels within
+/// `work_area`. Returns `None` when the work area cannot comfortably fit two panels side-by-side.
+pub fn place_side_by_side_pair(work_area: ScreenRect) -> Option<(ScreenRect, ScreenRect)> {
+    let available_width = work_area.width - 2 * EDGE_MARGIN - SIDE_BY_SIDE_GAP;
+    if available_width < 2 * MIN_SIDE_BY_SIDE_PANEL_WIDTH {
+        return None;
+    }
+
+    let panel_width = (available_width / 2).min(PANEL_WIDTH);
+    let panel_height = PANEL_HEIGHT.min((work_area.height - 2 * EDGE_MARGIN).max(320));
+    let total_width = panel_width * 2 + SIDE_BY_SIDE_GAP;
+    let left_x = work_area.x + (work_area.width - total_width) / 2;
+    let right_x = left_x + panel_width + SIDE_BY_SIDE_GAP;
+    let y = work_area.y + (work_area.height - panel_height) / 2;
+
+    Some((
+        ScreenRect {
+            x: left_x,
+            y,
+            width: panel_width,
+            height: panel_height,
+        },
+        ScreenRect {
+            x: right_x,
+            y,
+            width: panel_width,
+            height: panel_height,
+        },
+    ))
+}
 
 /// Resolve the target display and clamped bounds for the floating JSON editor panel.
 /// When `cursor` is `None` and `cascade_index > 0`, shifts the centered window gently so multiple
@@ -364,9 +428,9 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let (x, y) = place_near_cursor(1900, 1060, 680, 480, work, 16, 14);
-        assert!(x >= 16 && x + 680 <= 1904);
-        assert!(y >= 16 && y + 480 <= 1064);
+        let (x, y) = place_near_cursor(1900, 1060, PANEL_WIDTH, PANEL_HEIGHT, work, 16, 14);
+        assert!(x >= 16 && x + PANEL_WIDTH <= 1904);
+        assert!(y >= 16 && y + PANEL_HEIGHT <= 1064);
     }
 
     #[test]
@@ -377,9 +441,9 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let (x, y) = place_near_cursor(-1910, 50, 680, 480, work, 16, 14);
-        assert!(x >= -1904 && x + 680 <= -16);
-        assert!(y >= 16 && y + 480 <= 1064);
+        let (x, y) = place_near_cursor(-1910, 50, PANEL_WIDTH, PANEL_HEIGHT, work, 16, 14);
+        assert!(x >= -1904 && x + PANEL_WIDTH <= -16);
+        assert!(y >= 16 && y + PANEL_HEIGHT <= 1064);
     }
 
     #[test]
@@ -437,5 +501,48 @@ mod tests {
         let (x, y) = place_near_tray_anchor(anchor, TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT, work, 8, 6);
         assert_eq!(x, 1440 - TRAY_MENU_WIDTH - 8);
         assert_eq!(y, 30);
+    }
+
+    #[test]
+    fn places_side_by_side_pair_centered_on_1440_display() {
+        let work = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1440,
+            height: 900,
+        };
+        let (left, right) = place_side_by_side_pair(work).expect("1440px display should fit pair");
+        assert_eq!(left.width, PANEL_WIDTH);
+        assert_eq!(right.width, PANEL_WIDTH);
+        assert_eq!(left.height, PANEL_HEIGHT);
+        assert_eq!(right.height, PANEL_HEIGHT);
+        assert_eq!(right.x - (left.x + left.width), SIDE_BY_SIDE_GAP);
+        assert!(left.x >= EDGE_MARGIN);
+        assert!(right.x + right.width <= work.width - EDGE_MARGIN);
+        assert_eq!(left.y, right.y);
+    }
+
+    #[test]
+    fn scales_side_by_side_width_down_on_1280_display_and_skips_too_narrow() {
+        let work_1280 = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        let (left, right) =
+            place_side_by_side_pair(work_1280).expect("1280px display should fit scaled pair");
+        assert!(left.width < PANEL_WIDTH && left.width >= MIN_SIDE_BY_SIDE_PANEL_WIDTH);
+        assert_eq!(left.width, right.width);
+        assert!(left.x >= EDGE_MARGIN);
+        assert!(right.x + right.width <= work_1280.width - EDGE_MARGIN);
+
+        let narrow = ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1024,
+            height: 768,
+        };
+        assert!(place_side_by_side_pair(narrow).is_none());
     }
 }

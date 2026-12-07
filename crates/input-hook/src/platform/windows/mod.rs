@@ -36,7 +36,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
@@ -45,10 +45,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
     HC_ACTION, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
-    WindowFromPoint,
+    SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WindowFromPoint,
 };
 
 use crate::clipboard::{AutoCopyBaseline, CopyShortcutStep};
@@ -823,6 +823,35 @@ pub fn window_contains_screen_point(hwnd_raw: isize, point: ScreenPoint) -> Opti
             && point.y >= rect.top
             && point.y < rect.bottom,
     )
+}
+
+/// Move and resize a Win32 `HWND` using logical 96-DPI screen bounds.
+pub fn set_window_bounds(hwnd_raw: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+    if hwnd_raw == 0 || width <= 0 || height <= 0 {
+        return false;
+    }
+    let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+    // SAFETY: `hwnd` is a live Win32 window handle queried and repositioned on the UI thread.
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let scale = f64::from(dpi) / 96.0;
+    let px_x = (f64::from(x) * scale).round() as i32;
+    let px_y = (f64::from(y) * scale).round() as i32;
+    let px_w = (f64::from(width) * scale).round() as i32;
+    let px_h = (f64::from(height) * scale).round() as i32;
+    // SAFETY: `hwnd` is a live Win32 window handle moved on the UI thread without changing Z-order
+    // or activation.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            px_x,
+            px_y,
+            px_w,
+            px_h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
 }
 
 /// Query the current global cursor location in Win32 physical screen coordinates.

@@ -313,6 +313,24 @@ pub fn window_contains_screen_point(
     }
 }
 
+pub fn set_window_bounds(native_handle: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::set_window_bounds(native_handle, x, y, width, height)
+    }
+
+    #[cfg(windows)]
+    {
+        windows::set_window_bounds(native_handle, x, y, width, height)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (native_handle, x, y, width, height);
+        false
+    }
+}
+
 pub fn set_status_item_highlighted(ns_status_item_raw: isize, highlighted: bool) {
     #[cfg(target_os = "macos")]
     {

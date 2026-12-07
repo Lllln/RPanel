@@ -569,6 +569,32 @@ pub fn window_contains_screen_point(ns_view_raw: isize, point: ScreenPoint) -> O
     Some(px >= left && px < right && py >= top && py < bottom)
 }
 
+/// Move and resize the `NSWindow` owning `ns_view_raw` using Quartz top-left logical bounds.
+pub fn set_window_bounds(ns_view_raw: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+    if ns_view_raw == 0 || width <= 0 || height <= 0 {
+        return false;
+    }
+    let primary_height = core_graphics::display::CGDisplay::main().bounds().size.height;
+    let frame = objc2_foundation::NSRect::new(
+        objc2_foundation::NSPoint::new(
+            f64::from(x),
+            primary_height - (f64::from(y) + f64::from(height)),
+        ),
+        objc2_foundation::NSSize::new(f64::from(width), f64::from(height)),
+    );
+    // SAFETY: `ns_view_raw` is a live `NSView*` obtained from GPUI's AppKit window handle on the
+    // main thread; we check for null before calling `setFrame:display:`.
+    unsafe {
+        let ns_view = ns_view_raw as *mut objc2::runtime::AnyObject;
+        let ns_window: *mut objc2::runtime::AnyObject = objc2::msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return false;
+        }
+        let _: () = objc2::msg_send![ns_window, setFrame: frame, display: true];
+    }
+    true
+}
+
 /// Query the current global cursor location in Quartz top-left logical coordinates.
 pub fn current_cursor_position() -> Option<ScreenPoint> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState).ok()?;

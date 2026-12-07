@@ -355,6 +355,14 @@ pub fn window_contains_screen_point(native_handle: isize, point: ScreenPoint) ->
     platform::window_contains_screen_point(native_handle, point)
 }
 
+/// Move and resize a native floating window to logical top-left bounds `(x, y, width, height)`.
+///
+/// - On macOS, `native_handle` is the `NSView*` pointer from `AppKitWindowHandle::ns_view`.
+/// - On Windows, `native_handle` is the `HWND` value from `Win32WindowHandle::hwnd`.
+pub fn set_window_bounds(native_handle: isize, x: i32, y: i32, width: i32, height: i32) -> bool {
+    platform::set_window_bounds(native_handle, x, y, width, height)
+}
+
 /// Set or clear the macOS `NSStatusBarButton` highlight state for an `NSStatusItem*`.
 /// No-op on non-macOS platforms.
 pub fn set_status_item_highlighted(ns_status_item_raw: isize, highlighted: bool) {

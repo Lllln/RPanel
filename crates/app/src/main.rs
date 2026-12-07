@@ -19,9 +19,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Sender, unbounded};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext, Entity, Global, QuitMode, Render, Result,
-    Styled, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
-    WindowOptions, rgb, transparent_black,
+    ActivationPolicy, AnyWindowHandle, App, AppContext, Bounds, DisplayId, Entity, Global, Pixels,
+    QuitMode, Render, Result, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowKind, WindowOptions, rgb, transparent_black,
 };
 use input_hook::{
     GlobalHotkeyEvent, GlobalHotkeyHandle, HookConfig, HookControl, HookError, HookEvent,
@@ -33,7 +33,8 @@ use tracing_subscriber::EnvFilter;
 
 use crate::placement::{
     ScreenRect, resolve_panel_placement, resolve_quick_menu_placement,
-    resolve_shelf_hint_placement, resolve_shelf_placement, resolve_tray_menu_placement,
+    resolve_shelf_hint_placement, resolve_shelf_placement, resolve_side_by_side_pair_placement,
+    resolve_tray_menu_placement,
 };
 use crate::state::{AppSettings, PanelDraftSnapshot};
 use crate::tray::{TrayCommand, TrayController, TrayIconClick};
@@ -310,7 +311,14 @@ fn main() {
 }"#
                     .to_string()
                 });
-                open_floating_panel(PanelInitContent::Raw(Some(sample)), None, false, true, cx);
+                open_floating_panel(
+                    PanelInitContent::Raw(Some(sample)),
+                    None,
+                    false,
+                    true,
+                    None,
+                    cx,
+                );
             }
 
             // Periodically prune stale (>24h) temporary shelf archives while keeping any active packed ZIP.
@@ -424,17 +432,10 @@ fn main() {
                                 req.is_explicit_selection,
                                 cx,
                             );
-                            open_floating_panel(content, req.cursor, true, true, cx);
+                            open_floating_panel(content, req.cursor, true, true, None, cx);
                         }
                         for _ in 0..pending_new_panels {
-                            let clipboard = input_hook::clipboard::read_clipboard_text().ok();
-                            open_floating_panel(
-                                PanelInitContent::Raw(clipboard),
-                                None,
-                                true,
-                                false,
-                                cx,
-                            );
+                            open_comparison_panel_from_clipboard(cx);
                         }
                         for req in pending_shelf_editors {
                             handle_shelf_editor_request(req, cx);
@@ -579,7 +580,7 @@ fn handle_tray_command(cmd: TrayCommand, cx: &mut App) -> bool {
         TrayCommand::OpenFromClipboard => {
             let clipboard = input_hook::clipboard::read_clipboard_text().ok();
             let content = resolve_open_editor_content(clipboard, false, cx);
-            open_floating_panel(content, None, true, true, cx);
+            open_floating_panel(content, None, true, true, None, cx);
             false
         }
         TrayCommand::OpenFileShelf => {
@@ -1039,11 +1040,61 @@ fn open_quick_menu(
     }
 }
 
+fn open_comparison_panel_from_clipboard(cx: &mut App) {
+    let clipboard = input_hook::clipboard::read_clipboard_text().ok();
+    let existing_panels = cx.global::<AppRuntime>().active_panels.clone();
+    let live_panels: Vec<_> = existing_panels
+        .into_iter()
+        .filter(|tracked| tracked.handle.update(cx, |_, _, _| ()).is_ok())
+        .collect();
+
+    let placement_override = if live_panels.len() == 1 {
+        let preferred_display = live_panels[0]
+            .handle
+            .update(cx, |_, window, cx| window.display(cx).map(|d| d.id()))
+            .ok()
+            .flatten();
+        if let Some((display_id, left_bounds, right_bounds)) =
+            resolve_side_by_side_pair_placement(preferred_display, cx)
+        {
+            reposition_window(&live_panels[0].handle, left_bounds, cx);
+            Some((display_id, right_bounds))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    open_floating_panel(
+        PanelInitContent::Raw(clipboard),
+        None,
+        false,
+        false,
+        placement_override,
+        cx,
+    );
+}
+
+fn reposition_window(handle: &AnyWindowHandle, bounds: Bounds<Pixels>, cx: &mut App) {
+    let _ = handle.update(cx, |_, window, _| {
+        let Some(raw_handle) = native_window_handle(window) else {
+            return;
+        };
+        let x = f32::from(bounds.origin.x).round() as i32;
+        let y = f32::from(bounds.origin.y).round() as i32;
+        let width = f32::from(bounds.size.width).round() as i32;
+        let height = f32::from(bounds.size.height).round() as i32;
+        input_hook::set_window_bounds(raw_handle, x, y, width, height);
+    });
+}
+
 fn open_floating_panel(
     init_content: PanelInitContent,
     cursor: Option<ScreenPoint>,
     auto_hide_on_blur: bool,
     dismiss_existing_unpinned: bool,
+    placement_override: Option<(Option<DisplayId>, Bounds<Pixels>)>,
     cx: &mut App,
 ) {
     let initial_pinned = !auto_hide_on_blur;
@@ -1101,12 +1152,17 @@ fn open_floating_panel(
         }
     }
 
-    let cascade_index = if cursor.is_none() {
-        kept_panels.len()
-    } else {
-        0
+    let (display_id, bounds) = match placement_override {
+        Some(explicit) => explicit,
+        None => {
+            let cascade_index = if cursor.is_none() {
+                kept_panels.len()
+            } else {
+                0
+            };
+            resolve_panel_placement(cursor, cascade_index, cx)
+        }
     };
-    let (display_id, bounds) = resolve_panel_placement(cursor, cascade_index, cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id,
@@ -1337,18 +1393,64 @@ fn handle_shelf_editor_request(req: ShelfEditorRequest, cx: &mut App) {
     match req {
         ShelfEditorRequest::OpenSingle(path) => match std::fs::read_to_string(&path) {
             Ok(text) => {
-                open_floating_panel(PanelInitContent::Raw(Some(text)), None, false, true, cx);
+                open_floating_panel(PanelInitContent::Raw(Some(text)), None, false, true, None, cx);
             }
             Err(err) => {
                 warn!(path = %path.display(), "failed to read shelf text file: {err}");
             }
         },
         ShelfEditorRequest::ComparePair(first, second) => {
-            if let Ok(text_a) = std::fs::read_to_string(&first) {
-                open_floating_panel(PanelInitContent::Raw(Some(text_a)), None, true, false, cx);
-            }
-            if let Ok(text_b) = std::fs::read_to_string(&second) {
-                open_floating_panel(PanelInitContent::Raw(Some(text_b)), None, true, false, cx);
+            let text_a = match std::fs::read_to_string(&first) {
+                Ok(text) => Some(text),
+                Err(err) => {
+                    warn!(path = %first.display(), "failed to read shelf compare file: {err}");
+                    None
+                }
+            };
+            let text_b = match std::fs::read_to_string(&second) {
+                Ok(text) => Some(text),
+                Err(err) => {
+                    warn!(path = %second.display(), "failed to read shelf compare file: {err}");
+                    None
+                }
+            };
+            match (text_a, text_b) {
+                (Some(a), Some(b)) => {
+                    let (left_override, right_override) =
+                        match resolve_side_by_side_pair_placement(None, cx) {
+                            Some((display_id, left, right)) => {
+                                (Some((display_id, left)), Some((display_id, right)))
+                            }
+                            None => (None, None),
+                        };
+                    open_floating_panel(
+                        PanelInitContent::Raw(Some(a)),
+                        None,
+                        false,
+                        true,
+                        left_override,
+                        cx,
+                    );
+                    open_floating_panel(
+                        PanelInitContent::Raw(Some(b)),
+                        None,
+                        false,
+                        false,
+                        right_override,
+                        cx,
+                    );
+                }
+                (Some(single), None) | (None, Some(single)) => {
+                    open_floating_panel(
+                        PanelInitContent::Raw(Some(single)),
+                        None,
+                        false,
+                        true,
+                        None,
+                        cx,
+                    );
+                }
+                (None, None) => {}
             }
         }
     }
