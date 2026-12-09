@@ -24,7 +24,9 @@ use tracing::{debug, error, info, warn};
 use crate::clipboard::{AutoCopyBaseline, CopyShortcutStep};
 use crate::edge_drag::MonitorRect;
 use crate::state_machine::{LongPressStateMachine, StateAction};
-use crate::worker::{PlatformActions, WorkerCommand, capture_or_none, spawn_worker};
+use crate::worker::{
+    DragBaseline, PlatformActions, WorkerCommand, capture_or_none, spawn_worker,
+};
 use crate::{
     CaptureResult, HookConfig, HookControl, HookError, HookHandle, RPANEL_INJECTED_TAG,
     ScreenPoint, clipboard,
@@ -85,15 +87,17 @@ impl PlatformActions for MacActions {
         macos_monitor_rect_at(pos)
     }
 
-    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<i64> {
-        Some(macos_drag_pasteboard_change_count())
+    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<DragBaseline> {
+        Some(DragBaseline::MacPasteboardChangeCount(
+            macos_drag_pasteboard_change_count(),
+        ))
     }
 
-    fn is_live_file_drag(&self, baseline: Option<i64>) -> bool {
+    fn is_live_file_drag(&self, baseline: Option<DragBaseline>) -> bool {
         macos_is_new_file_drag(baseline)
     }
 
-    fn is_file_drag_active(&self, baseline: Option<i64>) -> bool {
+    fn is_file_drag_active(&self, baseline: Option<DragBaseline>) -> bool {
         macos_is_new_file_drag(baseline)
     }
 }
@@ -288,7 +292,7 @@ fn handle_cg_event(
         CGEventType::LeftMouseUp => {
             let was_dragging = control.is_left_dragging();
             control.set_left_dragging(false);
-            if was_dragging && control.is_shelf_enabled() {
+            if was_dragging {
                 let _ = cmd_tx.send(WorkerCommand::LeftMouseUp { position: pos });
             }
             return CallbackResult::Keep;
@@ -378,23 +382,35 @@ fn macos_monitor_rect_at(pos: ScreenPoint) -> Option<MonitorRect> {
 fn macos_drag_pasteboard_change_count() -> i64 {
     use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
 
-    let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
-    drag_pb.changeCount() as i64
+    objc2::rc::autoreleasepool(|_| {
+        let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+        drag_pb.changeCount() as i64
+    })
 }
 
-fn macos_is_new_file_drag(baseline: Option<i64>) -> bool {
+fn macos_is_new_file_drag(baseline: Option<DragBaseline>) -> bool {
     use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL};
     use objc2_foundation::NSArray;
 
-    let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
-    let current_count = drag_pb.changeCount() as i64;
-    if let Some(base) = baseline
-        && current_count == base
-    {
+    let Some(DragBaseline::MacPasteboardChangeCount(base)) = baseline else {
         return false;
-    }
-    let desired = unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) };
-    drag_pb.availableTypeFromArray(&desired).is_some()
+    };
+
+    objc2::rc::autoreleasepool(|_| {
+        let drag_pb = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameDrag) };
+        let current_count = drag_pb.changeCount() as i64;
+        if current_count == base {
+            return false;
+        }
+        let desired = unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) };
+        if drag_pb.availableTypeFromArray(&desired).is_none() {
+            return false;
+        }
+        let Some(url) = drag_pb.stringForType(unsafe { NSPasteboardTypeFileURL }) else {
+            return false;
+        };
+        url.to_string().starts_with("file://")
+    })
 }
 
 fn dispatch_action(

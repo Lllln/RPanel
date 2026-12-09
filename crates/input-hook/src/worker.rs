@@ -51,6 +51,22 @@ pub enum WorkerCommand {
     Shutdown,
 }
 
+/// Platform-specific baseline snapshot captured on `LeftMouseDown` to distinguish genuine
+/// OS file drags from window moves/resizes, marquee selections, scrollbars, or text drags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragBaseline {
+    /// macOS: `NSPasteboardNameDrag.changeCount` recorded at `LeftMouseDown`.
+    MacPasteboardChangeCount(i64),
+    /// Windows: external root window handle, its GUI thread ID, its initial bounds,
+    /// and any pre-existing visible `SysDragImage` HWND present at `LeftMouseDown`.
+    WinWindow {
+        root_hwnd: isize,
+        thread_id: u32,
+        initial_rect: MonitorRect,
+        initial_drag_image_hwnd: isize,
+    },
+}
+
 /// Platform hooks implement these side-effect callbacks executed strictly off the OS hook thread.
 pub trait PlatformActions: Send + 'static {
     fn replay_short_click(&self, down_at: ScreenPoint, up_at: ScreenPoint);
@@ -76,21 +92,26 @@ pub trait PlatformActions: Send + 'static {
         None
     }
 
-    /// Snapshot platform drag state at `LeftMouseDown` (on macOS: `NSPasteboardNameDrag.changeCount`;
-    /// on Windows: `Some(1)` if pointer started over Explorer/Desktop/file manager, else `None`).
-    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<i64> {
+    /// Snapshot platform drag state at `LeftMouseDown`. Returns `None` when the pointer did not
+    /// start in a context capable of initiating an external file drag.
+    fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<DragBaseline> {
         None
     }
 
-    /// Returns `true` if a live external file drag is confirmed for the current left-drag session.
-    fn is_live_file_drag(&self, _baseline: Option<i64>) -> bool {
+    /// Returns `true` only when a live external OS file drag is confirmed for the current
+    /// left-drag session (never for window moves, marquee selections, scrollbars, or text drags).
+    fn is_live_file_drag(&self, _baseline: Option<DragBaseline>) -> bool {
         false
     }
 
-    /// Best-effort check whether an OS file drag is currently active for the edge-dwell fallback.
-    fn is_file_drag_active(&self, _baseline: Option<i64>) -> bool {
-        true
+    /// Returns `true` only when an external OS file drag is confirmed for the edge-dwell trigger.
+    /// Defaults to [`Self::is_live_file_drag`] so non-file drags never pop open the shelf.
+    fn is_file_drag_active(&self, baseline: Option<DragBaseline>) -> bool {
+        self.is_live_file_drag(baseline)
     }
+
+    /// Optional platform cleanup hook invoked on `LeftMouseUp` to cancel any active drag probe.
+    fn on_drag_ended(&self) {}
 }
 
 /// Spawn the dedicated worker thread handling hold timers, event replay, and selection capture.
@@ -121,8 +142,9 @@ fn worker_loop<A: PlatformActions>(
     let mut cached_monitor: Option<MonitorRect> = None;
     let mut last_left_down: Option<AutoCopyBaseline> = None;
     let mut drag_down_pos: Option<ScreenPoint> = None;
-    let mut drag_baseline: Option<i64> = None;
+    let mut drag_baseline: Option<DragBaseline> = None;
     let mut drag_hint_shown = false;
+    let mut edge_triggered_in_drag = false;
     let mut last_drag_probe: Option<Instant> = None;
 
     loop {
@@ -158,6 +180,7 @@ fn worker_loop<A: PlatformActions>(
                             edge_detector.on_dwell_timer(generation, now)
                             && actions.is_file_drag_active(drag_baseline)
                         {
+                            edge_triggered_in_drag = true;
                             let _ = event_tx.send(HookEvent::ShelfEdgeTriggered { position, edge });
                         }
                     }
@@ -206,6 +229,7 @@ fn worker_loop<A: PlatformActions>(
                 drag_down_pos = Some(position);
                 drag_baseline = actions.drag_start_baseline(position);
                 drag_hint_shown = false;
+                edge_triggered_in_drag = false;
                 last_drag_probe = None;
                 edge_detector.on_left_down(position);
                 if let Some(seq) = actions.clipboard_sequence_number() {
@@ -213,11 +237,17 @@ fn worker_loop<A: PlatformActions>(
                 }
             }
             WorkerCommand::LeftDragMove { position, edge, at } => {
+                // Skip shelf drag probing and edge-dwell arming entirely when mouse-down did not
+                // capture a candidate drag baseline (e.g. non-file-manager windows on Windows).
+                if drag_baseline.is_none() {
+                    continue;
+                }
+
                 if !drag_hint_shown
                     && let Some(down_at) = drag_down_pos
                     && down_at.distance_squared(position) >= 16 * 16
                     && last_drag_probe
-                        .is_none_or(|prev| at.saturating_duration_since(prev) >= std::time::Duration::from_millis(35))
+                        .is_none_or(|prev| at.saturating_duration_since(prev) >= std::time::Duration::from_millis(25))
                 {
                     last_drag_probe = Some(at);
                     if actions.is_live_file_drag(drag_baseline) {
@@ -255,6 +285,7 @@ fn worker_loop<A: PlatformActions>(
                         EdgeDragAction::TriggerShelf { position, edge } => {
                             edge_dwell = None;
                             if actions.is_file_drag_active(drag_baseline) {
+                                edge_triggered_in_drag = true;
                                 let _ = event_tx
                                     .send(HookEvent::ShelfEdgeTriggered { position, edge });
                             }
@@ -269,12 +300,11 @@ fn worker_loop<A: PlatformActions>(
                 drag_down_pos = None;
                 drag_baseline = None;
                 last_drag_probe = None;
+                actions.on_drag_ended();
                 let was_hint = std::mem::replace(&mut drag_hint_shown, false);
-                let edge_ended = matches!(
-                    edge_detector.on_left_up(position),
-                    EdgeDragAction::DragEndedAfterTrigger { .. }
-                );
-                if was_hint || edge_ended {
+                let was_edge_triggered = std::mem::replace(&mut edge_triggered_in_drag, false);
+                let _ = edge_detector.on_left_up(position);
+                if was_hint || was_edge_triggered {
                     let _ = event_tx.send(HookEvent::ShelfDragEnded { position });
                 }
             }
@@ -490,5 +520,150 @@ mod tests {
 
         cmd_tx.send(WorkerCommand::Shutdown).unwrap();
         worker.join().unwrap();
+    }
+
+    #[derive(Clone)]
+    struct ShelfMockActions {
+        baseline: Option<DragBaseline>,
+        live_file_drag: Arc<std::sync::atomic::AtomicBool>,
+        drag_ended_calls: Arc<AtomicUsize>,
+    }
+
+    impl PlatformActions for ShelfMockActions {
+        fn replay_short_click(&self, _down_at: ScreenPoint, _up_at: ScreenPoint) {}
+        fn replay_drag_start(&self, _down_at: ScreenPoint, _current: ScreenPoint) {}
+        fn replay_drag_end(&self, _up_at: ScreenPoint) {}
+        fn capture_selection(&self) -> CaptureResult {
+            CaptureResult {
+                text: None,
+                source: CaptureSource::None,
+            }
+        }
+        fn monitor_work_area_at(&self, _pos: ScreenPoint) -> Option<MonitorRect> {
+            Some(MonitorRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
+        }
+        fn drag_start_baseline(&self, _down_at: ScreenPoint) -> Option<DragBaseline> {
+            self.baseline
+        }
+        fn is_live_file_drag(&self, _baseline: Option<DragBaseline>) -> bool {
+            self.live_file_drag.load(Ordering::Acquire)
+        }
+        fn on_drag_ended(&self) {
+            self.drag_ended_calls.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    #[test]
+    fn non_file_drag_to_screen_edge_never_triggers_shelf_or_hint() {
+        let state = Arc::new(Mutex::new(LongPressStateMachine::new(HookConfig::default())));
+        let (event_tx, event_rx) = unbounded();
+        let drag_ended_calls = Arc::new(AtomicUsize::new(0));
+        let actions = ShelfMockActions {
+            // Simulates dragging a window titlebar or webpage link: candidate baseline captured,
+            // but OLE/pasteboard probe confirms it is not a file drag.
+            baseline: Some(DragBaseline::MacPasteboardChangeCount(7)),
+            live_file_drag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            drag_ended_calls: Arc::clone(&drag_ended_calls),
+        };
+        let (cmd_tx, worker) = spawn_worker(state, event_tx, actions);
+
+        let t0 = Instant::now();
+        cmd_tx
+            .send(WorkerCommand::LeftMouseDown {
+                position: ScreenPoint::new(500, 500),
+                at: t0,
+            })
+            .unwrap();
+        cmd_tx
+            .send(WorkerCommand::LeftDragMove {
+                position: ScreenPoint::new(1915, 520),
+                edge: ShelfEdge::Right,
+                at: t0 + Duration::from_millis(40),
+            })
+            .unwrap();
+
+        // Wait past edge dwell threshold (140ms) and ensure no shelf event is emitted.
+        assert!(event_rx.recv_timeout(Duration::from_millis(240)).is_err());
+
+        cmd_tx
+            .send(WorkerCommand::LeftMouseUp {
+                position: ScreenPoint::new(1915, 520),
+            })
+            .unwrap();
+        assert!(event_rx.recv_timeout(Duration::from_millis(80)).is_err());
+
+        cmd_tx.send(WorkerCommand::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert_eq!(drag_ended_calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn confirmed_file_drag_triggers_hint_edge_and_drag_end() {
+        let state = Arc::new(Mutex::new(LongPressStateMachine::new(HookConfig::default())));
+        let (event_tx, event_rx) = unbounded();
+        let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drag_ended_calls = Arc::new(AtomicUsize::new(0));
+        let actions = ShelfMockActions {
+            baseline: Some(DragBaseline::MacPasteboardChangeCount(7)),
+            live_file_drag: Arc::clone(&live),
+            drag_ended_calls: Arc::clone(&drag_ended_calls),
+        };
+        let (cmd_tx, worker) = spawn_worker(state, event_tx, actions);
+
+        let t0 = Instant::now();
+        cmd_tx
+            .send(WorkerCommand::LeftMouseDown {
+                position: ScreenPoint::new(500, 500),
+                at: t0,
+            })
+            .unwrap();
+        // First move initiates async probe (still pending -> false).
+        cmd_tx
+            .send(WorkerCommand::LeftDragMove {
+                position: ScreenPoint::new(600, 500),
+                edge: ShelfEdge::Right,
+                at: t0 + Duration::from_millis(30),
+            })
+            .unwrap();
+        assert!(event_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // Probe confirms CF_HDROP / file URL -> next move past throttle emits hint & arms edge.
+        live.store(true, Ordering::Release);
+        cmd_tx
+            .send(WorkerCommand::LeftDragMove {
+                position: ScreenPoint::new(1915, 520),
+                edge: ShelfEdge::Right,
+                at: t0 + Duration::from_millis(70),
+            })
+            .unwrap();
+
+        let first = event_rx
+            .recv_timeout(Duration::from_millis(120))
+            .expect("expected ShelfDragHintShow");
+        assert!(matches!(first, HookEvent::ShelfDragHintShow { .. }));
+
+        let second = event_rx
+            .recv_timeout(Duration::from_millis(300))
+            .expect("expected ShelfEdgeTriggered after dwell");
+        assert!(matches!(second, HookEvent::ShelfEdgeTriggered { .. }));
+
+        cmd_tx
+            .send(WorkerCommand::LeftMouseUp {
+                position: ScreenPoint::new(1800, 520),
+            })
+            .unwrap();
+        let third = event_rx
+            .recv_timeout(Duration::from_millis(120))
+            .expect("expected ShelfDragEnded");
+        assert!(matches!(third, HookEvent::ShelfDragEnded { .. }));
+
+        cmd_tx.send(WorkerCommand::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert_eq!(drag_ended_calls.load(Ordering::Acquire), 1);
     }
 }

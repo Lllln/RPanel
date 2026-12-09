@@ -20,6 +20,7 @@ objc2-foundation.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows.workspace = true
+windows-core.workspace = true
 
 [[bin]]
 name = "hook-cli"

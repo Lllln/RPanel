@@ -1,3 +1,4 @@
+mod drag_probe;
 pub mod hotkey;
 pub mod keyboard;
 
@@ -35,16 +36,17 @@ use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos,
-    GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId,
-    HC_ACTION, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXVIRTUALSCREEN,
+    CallNextHookEx, DispatchMessageW, FindWindowExW, GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetMessageW,
+    GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, IsWindowVisible,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_REMOTESESSION, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
     SWP_NOZORDER, SetWindowPos, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
@@ -54,7 +56,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::clipboard::{AutoCopyBaseline, CopyShortcutStep};
 use crate::edge_drag::MonitorRect;
 use crate::state_machine::{LongPressStateMachine, StateAction};
-use crate::worker::{PlatformActions, WorkerCommand, capture_or_none, spawn_worker};
+use crate::worker::{
+    DragBaseline, PlatformActions, WorkerCommand, capture_or_none, spawn_worker,
+};
 use crate::{
     CaptureResult, HookConfig, HookControl, HookError, HookHandle, RPANEL_INJECTED_TAG,
     ScreenPoint, clipboard,
@@ -74,7 +78,9 @@ static PENDING_SYNTHETIC_RDOWN: AtomicUsize = AtomicUsize::new(0);
 static PENDING_SYNTHETIC_RUP: AtomicUsize = AtomicUsize::new(0);
 static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
 
-struct WinActions;
+struct WinActions {
+    drag_probe: Option<drag_probe::WinDragProbe>,
+}
 
 impl PlatformActions for WinActions {
     fn replay_short_click(&self, _down_at: ScreenPoint, _up_at: ScreenPoint) {
@@ -118,16 +124,25 @@ impl PlatformActions for WinActions {
         win_monitor_work_area_at(pos)
     }
 
-    fn drag_start_baseline(&self, down_at: ScreenPoint) -> Option<i64> {
-        if win_is_file_manager_or_desktop_at(down_at) {
-            Some(1)
-        } else {
-            None
+    fn drag_start_baseline(&self, down_at: ScreenPoint) -> Option<DragBaseline> {
+        if let Some(probe) = &self.drag_probe {
+            probe.reset_session();
         }
+        win_capture_drag_baseline(down_at)
     }
 
-    fn is_live_file_drag(&self, baseline: Option<i64>) -> bool {
-        baseline == Some(1)
+    fn is_live_file_drag(&self, baseline: Option<DragBaseline>) -> bool {
+        win_is_live_file_drag(baseline, self.drag_probe.as_ref())
+    }
+
+    fn is_file_drag_active(&self, baseline: Option<DragBaseline>) -> bool {
+        win_is_live_file_drag(baseline, self.drag_probe.as_ref())
+    }
+
+    fn on_drag_ended(&self) {
+        if let Some(probe) = &self.drag_probe {
+            probe.reset_session();
+        }
     }
 }
 
@@ -137,7 +152,10 @@ pub fn start_hook(config: HookConfig) -> Result<HookHandle, HookError> {
     let control = Arc::new(HookControl::new(config));
     let state = Arc::new(Mutex::new(LongPressStateMachine::new(config)));
 
-    let (cmd_tx, worker_handle) = spawn_worker(Arc::clone(&state), event_tx, WinActions);
+    let actions = WinActions {
+        drag_probe: drag_probe::WinDragProbe::start(),
+    };
+    let (cmd_tx, worker_handle) = spawn_worker(Arc::clone(&state), event_tx, actions);
     let (ready_tx, ready_rx) = unbounded::<Result<(), HookError>>();
     let hook_tid = Arc::new(AtomicU32::new(0));
 
@@ -310,7 +328,7 @@ unsafe extern "system" fn low_level_mouse_proc(
         } else if msg_id == WM_LBUTTONUP {
             let was_dragging = ctx.control.is_left_dragging();
             ctx.control.set_left_dragging(false);
-            if was_dragging && ctx.control.is_shelf_enabled() {
+            if was_dragging {
                 let _ = ctx.cmd_tx.send(WorkerCommand::LeftMouseUp { position: pos });
             }
             return false;
@@ -961,71 +979,142 @@ fn win_monitor_work_area_at(pos: ScreenPoint) -> Option<MonitorRect> {
     }
 }
 
-fn win_is_file_manager_or_desktop_at(pos: ScreenPoint) -> bool {
+fn win_capture_drag_baseline(pos: ScreenPoint) -> Option<DragBaseline> {
     let pt = POINT { x: pos.x, y: pos.y };
     let hwnd = unsafe { WindowFromPoint(pt) };
     if hwnd.is_invalid() {
-        return false;
+        return None;
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let target = if root.is_invalid() { hwnd } else { root };
 
-    let mut class_buf = [0u16; 128];
-    let len = unsafe { GetClassNameW(target, &mut class_buf) } as usize;
-    if len > 0 {
-        let class_name = String::from_utf16_lossy(&class_buf[..len]);
-        if matches!(
-            class_name.as_str(),
-            "CabinetWClass" | "ExploreWClass" | "Progman" | "WorkerW"
-        ) {
-            return true;
+    let mut pid = 0u32;
+    let thread_id = unsafe { GetWindowThreadProcessId(target, Some(&mut pid)) };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(target, &mut rect) }.is_err() {
+        return None;
+    }
+
+    let initial_rect = MonitorRect {
+        x: rect.left,
+        y: rect.top,
+        width: rect.right - rect.left,
+        height: rect.bottom - rect.top,
+    };
+    let initial_drag_image_hwnd = find_visible_sys_drag_image(0);
+
+    Some(DragBaseline::WinWindow {
+        root_hwnd: target.0 as isize,
+        thread_id,
+        initial_rect,
+        initial_drag_image_hwnd,
+    })
+}
+
+fn win_is_live_file_drag(
+    baseline: Option<DragBaseline>,
+    drag_probe: Option<&drag_probe::WinDragProbe>,
+) -> bool {
+    let Some(DragBaseline::WinWindow {
+        root_hwnd,
+        thread_id,
+        initial_rect,
+        initial_drag_image_hwnd,
+    }) = baseline
+    else {
+        return false;
+    };
+
+    let Some(probe) = drag_probe else {
+        return false;
+    };
+
+    // Moving or resizing any window (native titlebar/border via `GUI_INMOVESIZE`, or custom
+    // frameless titlebars whose window rect shifts) is never a file drag.
+    if win_is_in_move_size(thread_id) {
+        return false;
+    }
+
+    let target = HWND(root_hwnd as *mut std::ffi::c_void);
+    let mut current_rect = RECT::default();
+    if unsafe { GetWindowRect(target, &mut current_rect) }.is_err() {
+        return false;
+    }
+    if current_rect.left != initial_rect.x
+        || current_rect.top != initial_rect.y
+        || (current_rect.right - current_rect.left) != initial_rect.width
+        || (current_rect.bottom - current_rect.top) != initial_rect.height
+    {
+        return false;
+    }
+
+    // Gate on a visible external Windows Shell drag feedback window (`SysDragImage`) so normal
+    // interactions (window moves, marquee selection, scrollbars, painting, text highlighting)
+    // never flash the probe; once a system drag is live, ask OLE `IDropTarget::DragEnter` directly
+    // whether the `IDataObject` carries real files (`CF_HDROP`).
+    if find_visible_sys_drag_image(initial_drag_image_hwnd) == 0 {
+        return false;
+    }
+
+    probe.probe_current_drag()
+}
+
+fn win_is_in_move_size(thread_id: u32) -> bool {
+    let check_thread = |tid: u32| -> bool {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(tid, &mut info) }.is_ok() {
+            info.flags.contains(GUI_INMOVESIZE) || !info.hwndMoveSize.0.is_null()
+        } else {
+            false
+        }
+    };
+
+    (thread_id != 0 && check_thread(thread_id)) || check_thread(0)
+}
+
+fn find_visible_sys_drag_image(exclude_hwnd: isize) -> isize {
+    let self_pid = std::process::id();
+    let mut prev: Option<HWND> = None;
+
+    for _ in 0..64 {
+        let Ok(hwnd) = (unsafe {
+            FindWindowExW(None, prev, w!("SysDragImage"), PCWSTR::null())
+        }) else {
+            break;
+        };
+        prev = Some(hwnd);
+
+        let raw = hwnd.0 as isize;
+        if raw == 0 || raw == exclude_hwnd {
+            continue;
+        }
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            continue;
+        }
+
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+
+        let mut rc = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rc) }.is_ok()
+            && rc.right > rc.left
+            && rc.bottom > rc.top
+        {
+            return raw;
         }
     }
 
-    let mut pid = 0u32;
-    unsafe {
-        GetWindowThreadProcessId(target, Some(&mut pid));
-    }
-    if pid == 0 {
-        return false;
-    }
-    let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => handle,
-        Err(_) => return false,
-    };
-    let mut path_buf = [0u16; 512];
-    let mut size = path_buf.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(
-            proc_handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(path_buf.as_mut_ptr()),
-            &mut size,
-        )
-    }
-    .is_ok();
-    unsafe {
-        let _ = CloseHandle(proc_handle);
-    }
-    if !ok || size == 0 {
-        return false;
-    }
-    let full = String::from_utf16_lossy(&path_buf[..size as usize]);
-    let exe = full
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        exe.as_str(),
-        "explorer.exe"
-            | "pulse.exe"
-            | "files.exe"
-            | "onecommander.exe"
-            | "dopus.exe"
-            | "totalcmd64.exe"
-            | "totalcmd.exe"
-            | "doublecmd.exe"
-            | "q-dir.exe"
-    )
+    0
 }
