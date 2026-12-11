@@ -170,6 +170,7 @@ impl FloatingPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let is_fresh_raw = matches!(&init_content, PanelInitContent::Raw(Some(raw)) if !raw.trim().is_empty());
         let (source_format, initial_text, initial_feedback) = match init_content {
             PanelInitContent::Raw(Some(raw)) if !raw.trim().is_empty() => {
                 let converted = json_engine::convert_to_json(&raw);
@@ -193,8 +194,22 @@ impl FloatingPanel {
         doc.feedback = initial_feedback;
         let editor = create_json_editor_state(&initial_text, window, cx);
         let initial_validation = doc.validation.clone();
+        let auto_jump_pos = if is_fresh_raw
+            && source_format == SourceFormat::PlainText
+            && looks_like_malformed_json(&initial_text)
+        {
+            match &initial_validation {
+                ValidationStatus::Invalid(err) => Some(error_position(err)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         editor.update(cx, |state, cx| {
             sync_validation_diagnostics(state, &initial_validation, cx);
+            if let Some(pos) = auto_jump_pos {
+                state.set_cursor_position(pos, window, cx);
+            }
             state.focus(window, cx);
         });
 
@@ -394,6 +409,9 @@ impl FloatingPanel {
         let text = self.current_text(cx);
         match json_engine::format_pretty_detailed(&text) {
             Ok(pretty) => {
+                if self.doc.source_format == SourceFormat::PlainText {
+                    self.doc.source_format = SourceFormat::Json;
+                }
                 let msg = if pretty.repaired_newlines {
                     "已格式化 · 已修复断行"
                 } else {
@@ -411,6 +429,9 @@ impl FloatingPanel {
         let text = self.current_text(cx);
         match json_engine::minify_detailed(&text) {
             Ok(compact) => {
+                if self.doc.source_format == SourceFormat::PlainText {
+                    self.doc.source_format = SourceFormat::Json;
+                }
                 let msg = if compact.repaired_newlines {
                     "已压缩 · 已修复断行"
                 } else {
@@ -438,7 +459,15 @@ impl FloatingPanel {
         let text = self.current_text(cx);
         match json_engine::unescape_json_string(&text) {
             Ok(unescaped) => {
-                let output = json_engine::format_pretty(&unescaped).unwrap_or(unescaped);
+                let output = match json_engine::format_pretty(&unescaped) {
+                    Ok(pretty) => {
+                        if self.doc.source_format == SourceFormat::PlainText {
+                            self.doc.source_format = SourceFormat::Json;
+                        }
+                        pretty
+                    }
+                    Err(_) => unescaped,
+                };
                 self.replace_editor_text(output, "已去转义", window, cx);
             }
             Err(err) => {
@@ -454,10 +483,17 @@ impl FloatingPanel {
                 self.doc.source_format = converted.source_format;
                 let msg = if converted.repaired_newlines {
                     "已载入 · 已修复断行"
+                } else if converted.value.is_none() {
+                    "已载入原文"
                 } else {
                     "已载入"
                 };
                 self.replace_editor_text(converted.formatted, msg, window, cx);
+                if self.doc.source_format == SourceFormat::PlainText
+                    && looks_like_malformed_json(&self.current_text_cache)
+                {
+                    self.jump_to_error(window, cx);
+                }
             }
             Err(_) => {
                 self.set_error_feedback("剪贴板为空，无法载入内容", cx);
@@ -501,9 +537,7 @@ impl FloatingPanel {
 
     fn jump_to_error(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let ValidationStatus::Invalid(err) = &self.doc.validation {
-            let line = err.line.saturating_sub(1) as u32;
-            let col = err.column.saturating_sub(1) as u32;
-            let pos = Position::new(line, col);
+            let pos = error_position(err);
             self.editor.update(cx, |state, cx| {
                 state.unfold_at(pos, cx);
                 state.set_cursor_position(pos, window, cx);
@@ -511,6 +545,32 @@ impl FloatingPanel {
             });
         }
     }
+}
+
+fn error_position(err: &json_engine::ValidationError) -> Position {
+    Position::new(
+        err.line.saturating_sub(1) as u32,
+        err.column.saturating_sub(1) as u32,
+    )
+}
+
+/// Heuristic check for raw text that resembles malformed JSON (objects, arrays, commented JSON5,
+/// or JSON key-value fragments / log lines embedding JSON) so we can auto-focus the first error
+/// without moving the cursor on ordinary plain prose.
+fn looks_like_malformed_json(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return true;
+    }
+    if (trimmed.starts_with("//") || trimmed.starts_with("/*"))
+        && (trimmed.contains('{') || trimmed.contains('['))
+    {
+        return true;
+    }
+    trimmed.contains("\":")
 }
 
 fn has_nested_fold_candidates(candidates: &[gpui_kit::component::input::FoldRange]) -> bool {
@@ -806,5 +866,24 @@ impl Render for FloatingPanel {
                 inner_radius,
                 on_jump_error,
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_malformed_json_from_plain_prose() {
+        assert!(looks_like_malformed_json(r#"{"a": 1 "b": 2}"#));
+        assert!(looks_like_malformed_json("[1, 2,"));
+        assert!(looks_like_malformed_json("// comment\n{broken"));
+        assert!(looks_like_malformed_json(r#"INFO payload={"user": "alice" "id": 1}"#));
+        assert!(looks_like_malformed_json("\"key\": 123,\n\"next\":"));
+
+        assert!(!looks_like_malformed_json(""));
+        assert!(!looks_like_malformed_json("Just a regular sentence."));
+        assert!(!looks_like_malformed_json("1732619278"));
+        assert!(!looks_like_malformed_json("hello: world"));
     }
 }

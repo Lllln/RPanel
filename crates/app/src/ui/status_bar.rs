@@ -80,7 +80,28 @@ pub fn render_status_bar(
         );
 
     let status_pill = if is_error {
-        status_pill.cursor_pointer().on_click(on_jump_error)
+        status_pill
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(palette::ERR_TINT)))
+            .active(|s| s.bg(rgb(palette::ERR_BORDER)))
+            .on_click(on_jump_error)
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(palette::ERR_TINT))
+                    .border_1()
+                    .border_color(rgb(palette::ERR_BORDER))
+                    .text_xs()
+                    .text_color(rgb(palette::ERR_TEXT))
+                    .child("定位"),
+            )
     } else {
         status_pill
     };

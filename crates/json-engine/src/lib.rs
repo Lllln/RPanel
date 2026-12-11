@@ -115,9 +115,11 @@ mod tests {
     fn parses_standard_json_and_preserves_order() {
         let res = convert_to_json(r#"{"z":1,"a":[true,null,"ok"]}"#);
         assert_eq!(res.source_format, SourceFormat::Json);
-        assert_eq!(res.value, json!({"z": 1, "a": [true, null, "ok"]}));
+        assert_eq!(res.value, Some(json!({"z": 1, "a": [true, null, "ok"]})));
         let keys: Vec<&str> = res
             .value
+            .as_ref()
+            .unwrap()
             .as_object()
             .unwrap()
             .keys()
@@ -130,7 +132,7 @@ mod tests {
     fn unwraps_double_encoded_json_string() {
         let res = convert_to_json(r#""{\"user\":\"alice\",\"id\":42}""#);
         assert_eq!(res.source_format, SourceFormat::Json);
-        assert_eq!(res.value, json!({"user": "alice", "id": 42}));
+        assert_eq!(res.value, Some(json!({"user": "alice", "id": 42})));
     }
 
     #[test]
@@ -142,14 +144,17 @@ mod tests {
         }"#;
         let res = convert_to_json(json5_input);
         assert_eq!(res.source_format, SourceFormat::Json5);
-        assert_eq!(res.value, json!({"name": "RPanel", "tags": ["rust", "gpui"]}));
+        assert_eq!(
+            res.value,
+            Some(json!({"name": "RPanel", "tags": ["rust", "gpui"]}))
+        );
 
         let py_input = "{'active': True, 'deleted': False, 'meta': None}";
         let py_res = convert_to_json(py_input);
         assert_eq!(py_res.source_format, SourceFormat::Json5);
         assert_eq!(
             py_res.value,
-            json!({"active": true, "deleted": false, "meta": null})
+            Some(json!({"active": true, "deleted": false, "meta": null}))
         );
     }
 
@@ -160,10 +165,10 @@ mod tests {
         assert_eq!(res.source_format, SourceFormat::TableTsv);
         assert_eq!(
             res.value,
-            json!([
+            Some(json!([
                 {"id": 1, "name": "Alice", "score": 98.5, "code": "0012"},
                 {"id": 2, "name": "Bob", "score": 87, "code": "0099"}
-            ])
+            ]))
         );
     }
 
@@ -174,10 +179,10 @@ mod tests {
         assert_eq!(res.source_format, SourceFormat::TableCsv);
         assert_eq!(
             res.value,
-            json!([
+            Some(json!([
                 {"city": "San Francisco, CA", "pop": 808437, "capital": false},
                 {"city": "Tokyo", "pop": 13960000, "capital": true}
-            ])
+            ]))
         );
     }
 
@@ -194,12 +199,12 @@ Set-Cookie: b=2
         assert_eq!(res.source_format, SourceFormat::KeyValue);
         assert_eq!(
             res.value,
-            json!({
+            Some(json!({
                 "_status": "HTTP/1.1 200 OK",
                 "Content-Type": "application/json",
                 "Content-Length": 512,
                 "Set-Cookie": ["a=1", "b=2"]
-            })
+            }))
         );
     }
 
@@ -210,12 +215,12 @@ Set-Cookie: b=2
         assert_eq!(res.source_format, SourceFormat::KeyValue);
         assert_eq!(
             res.value,
-            json!({
+            Some(json!({
                 "HOST": "127.0.0.1",
                 "PORT": 8080,
                 "DEBUG": true,
                 "API_URL": "https://api.example.com/v1"
-            })
+            }))
         );
     }
 
@@ -226,11 +231,11 @@ Set-Cookie: b=2
         assert_eq!(res.source_format, SourceFormat::QueryString);
         assert_eq!(
             res.value,
-            json!({
+            Some(json!({
                 "q": "rust gpui",
                 "page": 2,
                 "tag": ["ui", "fast"]
-            })
+            }))
         );
 
         let raw = "a=1&b=hello%20world&ok=true";
@@ -238,18 +243,30 @@ Set-Cookie: b=2
         assert_eq!(raw_res.source_format, SourceFormat::QueryString);
         assert_eq!(
             raw_res.value,
-            json!({"a": 1, "b": "hello world", "ok": true})
+            Some(json!({"a": 1, "b": "hello world", "ok": true}))
         );
     }
 
     #[test]
-    fn falls_back_to_plain_text_object() {
-        let res = convert_to_json("Just a regular sentence copied from an article.");
+    fn preserves_plain_text_and_malformed_json_verbatim() {
+        let sentence = "Just a regular sentence copied from an article.";
+        let res = convert_to_json(sentence);
         assert_eq!(res.source_format, SourceFormat::PlainText);
-        assert_eq!(
-            res.value,
-            json!({"text": "Just a regular sentence copied from an article."})
-        );
+        assert_eq!(res.value, None);
+        assert_eq!(res.formatted, sentence);
+
+        let broken_json = "{\n  \"a\": 1\n  \"b\": 2\n}";
+        let broken_res = convert_to_json(broken_json);
+        assert_eq!(broken_res.source_format, SourceFormat::PlainText);
+        assert_eq!(broken_res.value, None);
+        assert_eq!(broken_res.formatted, broken_json);
+        match validate_json(&broken_res.formatted) {
+            ValidationStatus::Invalid(err) => {
+                assert_eq!(err.line, 3);
+                assert_eq!(err.column, 3);
+            }
+            other => panic!("expected invalid JSON status for broken input, got {other:?}"),
+        }
     }
 
     #[test]
@@ -288,7 +305,7 @@ Set-Cookie: b=2
         let res = convert_to_json(input);
         assert_eq!(res.source_format, SourceFormat::Json);
         assert!(!res.repaired_newlines);
-        assert_eq!(res.value, json!({"msg": "line1\nline2", "ok": true}));
+        assert_eq!(res.value, Some(json!({"msg": "line1\nline2", "ok": true})));
 
         let pretty = format_pretty_detailed(input).unwrap();
         assert!(!pretty.repaired_newlines);
@@ -302,10 +319,10 @@ Set-Cookie: b=2
         assert!(res.repaired_newlines);
         assert_eq!(
             res.value,
-            json!({
+            Some(json!({
                 "user_name": "alice",
                 "url": "https://example.com/very/long/path/to/resource"
-            })
+            }))
         );
     }
 
@@ -315,7 +332,10 @@ Set-Cookie: b=2
         let res = convert_to_json(split_quote);
         assert_eq!(res.source_format, SourceFormat::Json);
         assert!(res.repaired_newlines);
-        assert_eq!(res.value, json!({"msg": "say \"hi\"", "char": "中"}));
+        assert_eq!(
+            res.value,
+            Some(json!({"msg": "say \"hi\"", "char": "中"}))
+        );
     }
 
     #[test]
@@ -326,13 +346,13 @@ Set-Cookie: b=2
         assert!(res.repaired_newlines);
         assert_eq!(
             res.value,
-            json!({
+            Some(json!({
                 "id": 123456789,
                 "price": 99.95,
                 "ok": true,
                 "deleted": false,
                 "extra": null
-            })
+            }))
         );
     }
 
@@ -342,7 +362,10 @@ Set-Cookie: b=2
         let res = convert_to_json(wrapped);
         assert_eq!(res.source_format, SourceFormat::Json5);
         assert!(res.repaired_newlines);
-        assert_eq!(res.value, json!({"ok": true, "note": "helloworld"}));
+        assert_eq!(
+            res.value,
+            Some(json!({"ok": true, "note": "helloworld"}))
+        );
     }
 
     #[test]
@@ -351,13 +374,13 @@ Set-Cookie: b=2
         let res = convert_to_json(outer_broken);
         assert_eq!(res.source_format, SourceFormat::Json);
         assert!(res.repaired_newlines);
-        assert_eq!(res.value, json!({"user": "alice", "id": 42}));
+        assert_eq!(res.value, Some(json!({"user": "alice", "id": 42})));
 
         let inner_broken = r#""{\"msg\": \"hello\nworld\"}""#;
         let inner_res = convert_to_json(inner_broken);
         assert_eq!(inner_res.source_format, SourceFormat::Json);
         assert!(inner_res.repaired_newlines);
-        assert_eq!(inner_res.value, json!({"msg": "helloworld"}));
+        assert_eq!(inner_res.value, Some(json!({"msg": "helloworld"})));
     }
 
     #[test]
@@ -365,11 +388,15 @@ Set-Cookie: b=2
         let quoted_text = "\"just a quoted\nparagraph of prose\"";
         let res = convert_to_json(quoted_text);
         assert_eq!(res.source_format, SourceFormat::PlainText);
+        assert_eq!(res.value, None);
+        assert_eq!(res.formatted, quoted_text);
         assert!(!res.repaired_newlines);
 
         let broken_brace = "{not really json\nat all";
         let res2 = convert_to_json(broken_brace);
         assert_eq!(res2.source_format, SourceFormat::PlainText);
+        assert_eq!(res2.value, None);
+        assert_eq!(res2.formatted, broken_brace);
         assert!(!res2.repaired_newlines);
     }
 

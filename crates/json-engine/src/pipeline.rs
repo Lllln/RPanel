@@ -33,30 +33,42 @@ impl SourceFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConvertResult {
     pub source_format: SourceFormat,
-    pub value: Value,
+    /// Parsed JSON value when the input matched a structured parser; `None` when the original
+    /// text is preserved verbatim for direct editing in the panel.
+    pub value: Option<Value>,
     pub formatted: String,
     pub repaired_newlines: bool,
 }
 
 /// Convert arbitrary text into canonical formatted JSON using the heuristic parser chain.
+///
+/// When the input does not match any structured format (such as malformed JSON or plain text),
+/// the raw input is preserved verbatim (`value: None`, `source_format: PlainText`) so users can
+/// inspect syntax diagnostics and edit it directly in the panel.
 pub fn convert_to_json(input: &str) -> ConvertResult {
-    let (source_format, value, repaired_newlines) =
-        if let Some(res) = parsers::json_loose::try_parse_detailed(input) {
-            (res.source_format, res.value, res.repaired_newlines)
-        } else {
-            let (fmt, val) = parsers::table::try_parse(input)
-                .or_else(|| parsers::kv::try_parse(input))
-                .or_else(|| parsers::query::try_parse(input))
-                .unwrap_or_else(|| parsers::fallback::wrap_plain_text(input));
-            (fmt, val, false)
-        };
+    let parsed = if let Some(res) = parsers::json_loose::try_parse_detailed(input) {
+        Some((res.source_format, res.value, res.repaired_newlines))
+    } else {
+        parsers::table::try_parse(input)
+            .or_else(|| parsers::kv::try_parse(input))
+            .or_else(|| parsers::query::try_parse(input))
+            .map(|(fmt, val)| (fmt, val, false))
+    };
 
-    let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
-
-    ConvertResult {
-        source_format,
-        value,
-        formatted,
-        repaired_newlines,
+    if let Some((source_format, value, repaired_newlines)) = parsed {
+        let formatted = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string());
+        ConvertResult {
+            source_format,
+            value: Some(value),
+            formatted,
+            repaired_newlines,
+        }
+    } else {
+        ConvertResult {
+            source_format: SourceFormat::PlainText,
+            value: None,
+            formatted: input.to_string(),
+            repaired_newlines: false,
+        }
     }
 }

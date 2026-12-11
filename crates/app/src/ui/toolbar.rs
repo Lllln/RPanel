@@ -40,7 +40,7 @@ fn source_format_label(format: SourceFormat) -> &'static str {
         SourceFormat::TableCsv => "CSV 表格",
         SourceFormat::KeyValue => "键值对",
         SourceFormat::QueryString => "查询参数",
-        SourceFormat::PlainText => "纯文本",
+        SourceFormat::PlainText => "原文",
     }
 }
 
