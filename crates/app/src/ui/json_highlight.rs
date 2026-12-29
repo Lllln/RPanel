@@ -5,15 +5,16 @@ use gpui_kit::component::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
     InputHighlighterFactory, Rope,
 };
-use gpui_kit::{Context, HighlightStyle, SharedString, Window, rgb};
+use gpui_kit::{Context, FontStyle, HighlightStyle, SharedString, Window, rgb};
 
-/// Restrained Apple-inspired light-mode JSON syntax colors.
+/// Calm, high-legibility Apple/GitHub-inspired light-mode JSON syntax colors.
 mod syntax_colors {
-    pub const KEY: u32 = 0x7440A0;
-    pub const STRING: u32 = 0x1E7A4C;
-    pub const NUMBER: u32 = 0x9C5219;
-    pub const KEYWORD: u32 = 0x0066CC;
-    pub const PUNCTUATION: u32 = 0x6E6E73;
+    pub const KEY: u32 = 0x0550AE;
+    pub const STRING: u32 = 0x16794B;
+    pub const NUMBER: u32 = 0xB45309;
+    pub const BOOLEAN: u32 = 0x7C3AED;
+    pub const NULL: u32 = 0x8E8E96;
+    pub const PUNCTUATION: u32 = 0x98A2B3;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +22,8 @@ enum TokenKind {
     Key,
     String,
     Number,
-    Keyword,
+    Boolean,
+    Null,
     Punctuation,
 }
 
@@ -31,11 +33,14 @@ impl TokenKind {
             Self::Key => syntax_colors::KEY,
             Self::String => syntax_colors::STRING,
             Self::Number => syntax_colors::NUMBER,
-            Self::Keyword => syntax_colors::KEYWORD,
+            Self::Boolean => syntax_colors::BOOLEAN,
+            Self::Null => syntax_colors::NULL,
             Self::Punctuation => syntax_colors::PUNCTUATION,
         };
+        let font_style = matches!(self, Self::Null).then_some(FontStyle::Italic);
         HighlightStyle {
             color: Some(rgb(color).into()),
+            font_style,
             ..Default::default()
         }
     }
@@ -281,21 +286,21 @@ fn tokenize_and_fold(src: &str, tokens: &mut Vec<Token>, folds: &mut Vec<FoldRan
             b't' if bytes[i..].starts_with(b"true") && is_word_boundary(bytes, i + 4) => {
                 tokens.push(Token {
                     range: i..i + 4,
-                    kind: TokenKind::Keyword,
+                    kind: TokenKind::Boolean,
                 });
                 i += 4;
             }
             b'f' if bytes[i..].starts_with(b"false") && is_word_boundary(bytes, i + 5) => {
                 tokens.push(Token {
                     range: i..i + 5,
-                    kind: TokenKind::Keyword,
+                    kind: TokenKind::Boolean,
                 });
                 i += 5;
             }
             b'n' if bytes[i..].starts_with(b"null") && is_word_boundary(bytes, i + 4) => {
                 tokens.push(Token {
                     range: i..i + 4,
-                    kind: TokenKind::Keyword,
+                    kind: TokenKind::Null,
                 });
                 i += 4;
             }
@@ -330,8 +335,8 @@ mod tests {
         assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Key && &src[t.range.clone()] == "\"name\""));
         assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::String && &src[t.range.clone()] == "\"中文JSON\""));
         assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Number && &src[t.range.clone()] == "-42.5e1"));
-        assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Keyword && &src[t.range.clone()] == "true"));
-        assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Keyword && &src[t.range.clone()] == "null"));
+        assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Boolean && &src[t.range.clone()] == "true"));
+        assert!(hl.tokens.iter().any(|t| t.kind == TokenKind::Null && &src[t.range.clone()] == "null"));
 
         assert_eq!(
             hl.folds,

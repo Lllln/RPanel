@@ -1,6 +1,6 @@
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{Editor, EditorState, GutterStyle, Position, RopeExt, TabSize};
-use gpui_kit::{App, AppContext, Context, Entity, IntoElement, Styled, Window, px, rgb};
+use gpui_kit::{App, AppContext, Context, Entity, IntoElement, Styled, Window, px, relative, rgb};
 use json_engine::ValidationStatus;
 
 use crate::ui::json_highlight::json_highlighter_factory;
@@ -158,16 +158,19 @@ fn is_word_or_number_char(ch: char) -> bool {
     ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.' | '+' | '$')
 }
 
-/// Render the styled JSON code editor with restrained Apple-inspired gutter typography.
+/// Render the styled JSON code editor with airy line rhythm and quiet Apple-inspired gutter.
 pub fn render_json_editor(state: &Entity<EditorState>) -> impl IntoElement {
     let gutter = GutterStyle::default()
-        .with_gap(px(14.0))
+        .with_gap(px(16.0))
+        .with_line_number_font_size(px(11.5))
         .with_line_number_color(rgb(palette::LINE_NUMBER).into())
         .with_active_line_number_color(rgb(palette::INK_SECONDARY).into());
 
     Editor::new(state)
         .size_full()
         .h_full()
+        .text_size(px(13.0))
+        .line_height(relative(1.65))
         .appearance(false)
         .bordered(false)
         .gutter_style(gutter)

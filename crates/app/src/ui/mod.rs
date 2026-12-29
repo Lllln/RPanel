@@ -7,7 +7,45 @@ pub mod status_bar;
 pub mod toolbar;
 pub mod tray_menu;
 
+use std::sync::Arc;
+
+use gpui_kit::component::Theme;
+use gpui_kit::{App, rgb, rgba};
 use json_engine::JsonEngineError;
+
+/// Tune the global `gpui-component` light theme so the JSON editor canvas, caret, selection,
+/// active-line highlight, and primary action buttons match RPanel's calm Apple-inspired palette.
+pub fn apply_rpanel_theme(cx: &mut App) {
+    let theme = Theme::global_mut(cx);
+
+    // Crisp Apple blue primary actions (100% opaque, high contrast white icon/text).
+    theme.colors.primary = rgb(panel::palette::ACCENT).into();
+    theme.colors.primary_hover = rgb(panel::palette::ACCENT_HOVER).into();
+    theme.colors.primary_active = rgb(panel::palette::ACCENT_ACTIVE).into();
+    theme.colors.primary_foreground = rgb(0xFFFFFF).into();
+    theme.colors.button_primary = rgb(panel::palette::ACCENT).into();
+    theme.colors.button_primary_hover = rgb(panel::palette::ACCENT_HOVER).into();
+    theme.colors.button_primary_active = rgb(panel::palette::ACCENT_ACTIVE).into();
+    theme.colors.button_primary_foreground = rgb(0xFFFFFF).into();
+    theme.tokens.button_primary.background = rgb(panel::palette::ACCENT).into();
+    theme.tokens.button_primary_hover.background = rgb(panel::palette::ACCENT_HOVER).into();
+    theme.tokens.button_primary_active.background = rgb(panel::palette::ACCENT_ACTIVE).into();
+
+    // Calm ink, Apple blue caret & translucent selection for comfortable JSON editing.
+    theme.colors.foreground = rgb(panel::palette::INK_PRIMARY).into();
+    theme.colors.muted_foreground = rgb(panel::palette::INK_SECONDARY).into();
+    theme.colors.caret = rgb(panel::palette::ACCENT).into();
+    theme.colors.selection = rgba(0x007AFF24).into();
+
+    // Seamless white editor canvas with a soft cool-tinted active line instead of flat gray.
+    let highlight = Arc::make_mut(&mut theme.highlight_theme);
+    highlight.style.editor_background = Some(rgb(panel::palette::CARD_BG).into());
+    highlight.style.editor_gutter_background = Some(rgb(panel::palette::CARD_BG).into());
+    highlight.style.editor_foreground = Some(rgb(panel::palette::INK_PRIMARY).into());
+    highlight.style.editor_active_line = Some(rgb(panel::palette::EDITOR_ACTIVE_LINE).into());
+    highlight.style.editor_line_number = Some(rgb(panel::palette::LINE_NUMBER).into());
+    highlight.style.editor_active_line_number = Some(rgb(panel::palette::INK_SECONDARY).into());
+}
 
 /// Convert a `serde_json` syntax error message into concise Chinese without redundant line/col suffixes.
 pub fn localize_json_error_message(raw: &str) -> String {

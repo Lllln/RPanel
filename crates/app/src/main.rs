@@ -201,6 +201,7 @@ fn main() {
             gpui_kit::init(cx);
             cx.set_activation_policy(ActivationPolicy::Accessory);
             Theme::change(ThemeMode::Light, None, cx);
+            crate::ui::apply_rpanel_theme(cx);
             register_keybindings(cx);
             register_quick_menu_keybindings(cx);
             register_shelf_keybindings(cx);

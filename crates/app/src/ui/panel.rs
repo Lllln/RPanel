@@ -5,7 +5,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Sender;
-use gpui_kit::component::StyledExt;
+use gpui_kit::component::{Icon, StyledExt};
 use gpui_kit::component::input::{EditorState, InputEvent, Position};
 use gpui_kit::{
     App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding,
@@ -21,7 +21,7 @@ use crate::ui::editor::{
 };
 use crate::ui::format_engine_error;
 use crate::ui::status_bar::render_status_bar;
-use crate::ui::toolbar::{ToolbarCallbacks, render_toolbar};
+use crate::ui::toolbar::{CLOSE_SVG, COPY_SVG, ToolbarCallbacks, render_toolbar};
 
 actions!(
     rpanel,
@@ -77,22 +77,23 @@ pub mod palette {
     use json_engine::InsightTone;
 
     pub const SURFACE_BG: u32 = 0xF5F5F7;
-    pub const HEADER_BG: u32 = 0xFBFBFD;
+    pub const HEADER_BG: u32 = 0xFAFAFC;
     pub const CARD_BG: u32 = 0xFFFFFF;
-    pub const BORDER_OUTER: u32 = 0xD2D2D7;
-    pub const BORDER_SUBTLE: u32 = 0xE5E5EA;
-    pub const PILL_BG: u32 = 0xECECF1;
-    pub const HOVER_BG: u32 = 0xEAEAF0;
-    pub const ACTIVE_BG: u32 = 0xDFDFE6;
+    pub const EDITOR_ACTIVE_LINE: u32 = 0xF4F7FC;
+    pub const BORDER_OUTER: u32 = 0xD2D2DA;
+    pub const BORDER_SUBTLE: u32 = 0xEAEAEF;
+    pub const PILL_BG: u32 = 0xEFEFF4;
+    pub const HOVER_BG: u32 = 0xECECF2;
+    pub const ACTIVE_BG: u32 = 0xE2E2EA;
     pub const INK_PRIMARY: u32 = 0x1D1D1F;
-    pub const INK_SECONDARY: u32 = 0x6E6E73;
-    pub const INK_TERTIARY: u32 = 0x8E8E93;
-    pub const LINE_NUMBER: u32 = 0xAEAEB2;
+    pub const INK_SECONDARY: u32 = 0x636369;
+    pub const INK_TERTIARY: u32 = 0x8E8E96;
+    pub const LINE_NUMBER: u32 = 0xB8B8C0;
     pub const ACCENT: u32 = 0x007AFF;
     pub const ACCENT_HOVER: u32 = 0x006AE0;
     pub const ACCENT_ACTIVE: u32 = 0x005EC4;
-    pub const ACCENT_TINT: u32 = 0xE8F2FF;
-    pub const ACCENT_BORDER: u32 = 0xC6DFFF;
+    pub const ACCENT_TINT: u32 = 0xEAF3FF;
+    pub const ACCENT_BORDER: u32 = 0xC8E0FF;
     pub const STATUS_OK: u32 = 0x34C759;
     pub const STATUS_ERR: u32 = 0xFF3B30;
     pub const STATUS_MUTED: u32 = 0xAEAEB2;
@@ -654,7 +655,7 @@ impl Render for FloatingPanel {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(palette::SURFACE_BG))
+            .bg(rgb(palette::CARD_BG))
             .text_color(rgb(palette::INK_PRIMARY))
             .overflow_hidden();
 
@@ -723,25 +724,33 @@ impl Render for FloatingPanel {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .px(px(14.0))
+                .mx(px(12.0))
+                .mt(px(8.0))
+                .px(px(10.0))
                 .py(px(6.0))
+                .rounded(px(8.0))
                 .bg(rgb(palette::ERR_TINT))
-                .border_b_1()
+                .border_1()
                 .border_color(rgb(palette::ERR_BORDER))
                 .child(msg_area)
                 .child(
                     div()
                         .id("error-banner-dismiss")
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .flex_shrink_0()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
+                        .size(px(20.0))
+                        .rounded(px(5.0))
                         .cursor_pointer()
-                        .text_xs()
-                        .text_color(rgb(palette::ERR_TEXT))
                         .hover(|s| s.bg(rgb(palette::ERR_BORDER)))
                         .on_click(on_dismiss_error)
-                        .child("×"),
+                        .child(
+                            Icon::empty()
+                                .data(CLOSE_SVG)
+                                .size(px(12.0))
+                                .text_color(rgb(palette::ERR_TEXT)),
+                        ),
                 )
         });
 
@@ -763,10 +772,13 @@ impl Render for FloatingPanel {
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .px(px(14.0))
+                .mx(px(12.0))
+                .mt(px(8.0))
+                .px(px(10.0))
                 .py(px(6.0))
+                .rounded(px(8.0))
                 .bg(rgb(tint_bg))
-                .border_b_1()
+                .border_1()
                 .border_color(rgb(border))
                 .child(
                     div()
@@ -813,10 +825,13 @@ impl Render for FloatingPanel {
                 .child(
                     div()
                         .id("insight-banner-copy")
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
                         .flex_shrink_0()
                         .px(px(8.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
                         .bg(rgb(palette::CARD_BG))
                         .border_1()
                         .border_color(rgb(border))
@@ -826,6 +841,12 @@ impl Render for FloatingPanel {
                         .text_color(rgb(accent_fg))
                         .hover(|s| s.bg(rgb(border)))
                         .on_click(on_copy_insight)
+                        .child(
+                            Icon::empty()
+                                .data(COPY_SVG)
+                                .size(px(11.0))
+                                .text_color(rgb(accent_fg)),
+                        )
                         .child(copy_label),
                 )
         });
@@ -846,17 +867,13 @@ impl Render for FloatingPanel {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .p(px(10.0))
-                    .child(
-                        div()
-                            .size_full()
-                            .bg(rgb(palette::CARD_BG))
-                            .border_1()
-                            .border_color(rgb(palette::BORDER_SUBTLE))
-                            .rounded(px(10.0))
-                            .overflow_hidden()
-                            .child(render_json_editor(&self.editor)),
-                    ),
+                    .bg(rgb(palette::CARD_BG))
+                    .pt(px(8.0))
+                    .pb(px(4.0))
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .overflow_hidden()
+                    .child(render_json_editor(&self.editor)),
             )
             .child(render_status_bar(
                 &self.doc.validation,
